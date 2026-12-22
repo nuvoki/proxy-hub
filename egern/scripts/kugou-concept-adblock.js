@@ -8,7 +8,7 @@ export default async function (ctx) {
     if (typeof h.forEach === 'function') {
       h.forEach((v, k) => { out[k] = v; });
     } else if (typeof h === 'object') {
-      Object.keys(h).forEach((k) => { out[k] = h[k]; });
+      for (const k in h) out[k] = h[k];
     }
     return out;
   };
@@ -30,16 +30,27 @@ export default async function (ctx) {
       return undefined;
     }
   };
-  const __reqHeaders = __toObj(ctx.request && ctx.request.headers);
   const __hasResp = Boolean(ctx.response);
+  let __reqHeadersCache = null;
+  let __respHeadersCache = null;
+  const __getReqHeaders = () => __reqHeadersCache || (__reqHeadersCache = __toObj(ctx.request && ctx.request.headers));
+  const __getRespHeaders = () => __respHeadersCache || (__respHeadersCache = __hasResp ? __toObj(ctx.response.headers) : {});
   const __reqBody = !__hasResp && ctx.request ? await __readBody(ctx.request) : undefined;
   const $request = ctx.request
-    ? { url: ctx.request.url || '', method: ctx.request.method || 'GET', headers: __reqHeaders, body: __reqBody }
+    ? {
+        url: ctx.request.url || '',
+        method: ctx.request.method || 'GET',
+        get headers() { return __getReqHeaders(); },
+        body: __reqBody,
+      }
     : { url: '', method: 'GET', headers: {}, body: undefined };
-  const __respHeaders = __hasResp ? __toObj(ctx.response.headers) : {};
   const __respBody = __hasResp ? await __readBody(ctx.response) : undefined;
   const $response = __hasResp
-    ? { status: ctx.response.status, headers: __respHeaders, body: __respBody }
+    ? {
+        status: ctx.response.status,
+        get headers() { return __getRespHeaders(); },
+        body: __respBody,
+      }
     : undefined;
   const $env = (ctx && ctx.env) || {};
   const $argument = $env;
@@ -94,9 +105,10 @@ export default async function (ctx) {
   };
   const __cleanHeaders = (h) => {
     const out = {};
-    Object.keys(h || {}).forEach((k) => {
+    if (!h) return out;
+    for (const k in h) {
       if (k.toLowerCase() !== 'content-length') out[k] = h[k];
-    });
+    }
     return out;
   };
   const $httpClient = {
@@ -106,15 +118,18 @@ export default async function (ctx) {
   // Egern-native async compression: gzip/gunzip/deflate/inflate/brotli/unbrotli(Uint8Array)
   // -> Promise<Uint8Array | null>. Stash has no equivalent; scripts feature-detect it.
   const $compress = ctx.compress || undefined;
-  const __result = await new Promise((__resolve) => {
-    let __settled = false;
-    const $done = (res) => {
-      if (__settled) return;
-      __settled = true;
-      __resolve(res || {});
-    };
-    __doneRef = $done;
-    try {
+  let __settled = false;
+  let __syncResult;
+  let __resolveAsync = null;
+  const $done = (res) => {
+    if (__settled) return;
+    __settled = true;
+    const val = res || {};
+    if (__resolveAsync) __resolveAsync(val);
+    else __syncResult = val;
+  };
+  __doneRef = $done;
+  try {
 /**
  * Kugou Music Concept Edition (酷狗音乐概念版) iOS App AdBlock
  * Stash response script
@@ -150,8 +165,6 @@ function parseArguments() {
     searchAd: true,
     debug: false,
   };
-  // Only explicit true/false values override a default; anything else (e.g. an
-  // unsubstituted `${args.x}` placeholder) keeps the built-in default.
   const toBool = (v, def) => {
     if (typeof v === 'boolean') return v;
     const s = String(v).trim().toLowerCase();
@@ -161,23 +174,24 @@ function parseArguments() {
   };
   const applyObj = (obj) => {
     if (!obj || typeof obj !== 'object') return;
-    Object.keys(obj).forEach((k) => {
+    for (const k in obj) {
       if (k in cfg && obj[k] !== '' && obj[k] !== undefined && obj[k] !== null) {
         cfg[k] = toBool(obj[k], cfg[k]);
       }
-    });
+    }
   };
   if (typeof $argument !== 'undefined' && $argument) {
     if (typeof $argument === 'object') {
       applyObj($argument);
     } else if (typeof $argument === 'string') {
-      $argument.split('&').forEach((kv) => {
-        const idx = kv.indexOf('=');
-        if (idx === -1) return;
-        const k = kv.slice(0, idx).trim();
-        const v = kv.slice(idx + 1);
-        if (k in cfg) cfg[k] = toBool(v, cfg[k]);
-      });
+      const pairs = $argument.split('&');
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        const idx = pair.indexOf('=');
+        if (idx === -1) continue;
+        const k = pair.slice(0, idx).trim();
+        if (k in cfg) cfg[k] = toBool(pair.slice(idx + 1), cfg[k]);
+      }
     }
   }
   if (typeof $env === 'object' && $env) applyObj($env);
@@ -187,29 +201,48 @@ function parseArguments() {
 }
 
 const CFG = parseArguments();
-const URL_PATH = ($request.url || '').split('?')[0];
+
+function extractPathname(url) {
+  if (!url) return '';
+  const qIdx = url.indexOf('?');
+  const end = qIdx === -1 ? url.length : qIdx;
+  const proto = url.indexOf('://');
+  const slash = url.indexOf('/', proto === -1 ? 0 : proto + 3);
+  return slash === -1 || slash >= end ? '' : url.slice(slash, end);
+}
+
+const PATHNAME = extractPathname($request && $request.url);
 
 function log(msg) {
   if (CFG.debug) console.log('[kugou-concept-adblock] ' + msg);
 }
 
+const SPLASH_OVERRIDES = [
+  ['limit_times', 0],
+  ['boot_display_interval', 86400],
+  ['front_request_interval', 86400],
+  ['boot_fetch_ms', 0],
+  ['front_fetch_ms', 0],
+  ['boot_timeout_ms', 0],
+  ['front_timeout_ms', 0],
+];
+
 /**
  * Empty Kugou's standard `data.ads` container, which is either an Array
- * (e.g. lite_v_splash, lite_v_popup) or a map of slot -> Array
- * (e.g. lite_v_youth_home_banner, lite_v_vip_center, etc.).
- * Returns the number of ad items removed.
+ * or a map of slot -> Array. Returns the number of ad items removed.
  */
 function emptyAdsContainer(data) {
   if (!data || typeof data !== 'object' || !('ads' in data)) return 0;
   let removed = 0;
-  if (Array.isArray(data.ads)) {
-    removed += data.ads.length;
-    if (data.ads.length > 0) data.ads = [];
-  } else if (data.ads && typeof data.ads === 'object') {
-    for (const key of Object.keys(data.ads)) {
-      if (Array.isArray(data.ads[key]) && data.ads[key].length > 0) {
-        removed += data.ads[key].length;
-        data.ads[key] = [];
+  const ads = data.ads;
+  if (Array.isArray(ads)) {
+    removed = ads.length;
+    if (removed > 0) data.ads = [];
+  } else if (ads && typeof ads === 'object') {
+    for (const key in ads) {
+      if (Array.isArray(ads[key]) && ads[key].length > 0) {
+        removed += ads[key].length;
+        ads[key] = [];
       }
     }
   }
@@ -217,23 +250,16 @@ function emptyAdsContainer(data) {
 }
 
 function handleSplash(obj) {
-  if (!CFG.splash || !obj || !obj.data) return false;
+  if (!obj || !obj.data) return false;
   let changed = false;
   const removed = emptyAdsContainer(obj.data);
   if (removed > 0) changed = true;
 
   const conf = obj.data.config;
   if (conf && typeof conf === 'object') {
-    const overrides = {
-      limit_times: 0,
-      boot_display_interval: 86400,
-      front_request_interval: 86400,
-      boot_fetch_ms: 0,
-      front_fetch_ms: 0,
-      boot_timeout_ms: 0,
-      front_timeout_ms: 0,
-    };
-    for (const [k, v] of Object.entries(overrides)) {
+    for (let i = 0; i < SPLASH_OVERRIDES.length; i++) {
+      const k = SPLASH_OVERRIDES[i][0];
+      const v = SPLASH_OVERRIDES[i][1];
       if (k in conf && conf[k] !== v) {
         conf[k] = v;
         changed = true;
@@ -245,8 +271,8 @@ function handleSplash(obj) {
   return changed;
 }
 
-function handleStandardAdSlot(obj, label, enabled) {
-  if (!enabled || !obj || !obj.data) return false;
+function handleStandardAdSlot(obj, label) {
+  if (!obj || !obj.data) return false;
   const removed = emptyAdsContainer(obj.data);
   if (removed > 0) {
     log(`${label}: cleared ${removed} ad(s)`);
@@ -256,11 +282,13 @@ function handleStandardAdSlot(obj, label, enabled) {
 }
 
 function handleYuekuTab(obj) {
-  if (!CFG.banner || !obj || !obj.data || !Array.isArray(obj.data.responses)) return false;
+  if (!obj || !obj.data || !Array.isArray(obj.data.responses)) return false;
   let changed = false;
   let removed = 0;
+  const responses = obj.data.responses;
 
-  for (const item of obj.data.responses) {
+  for (let i = 0; i < responses.length; i++) {
+    const item = responses[i];
     if (!item || item.module !== 'banner' || typeof item.body !== 'string' || !item.body) {
       continue;
     }
@@ -282,11 +310,15 @@ function handleYuekuTab(obj) {
 }
 
 function handleVipTips(obj) {
-  if (!CFG.widget || !obj || !obj.data || typeof obj.data !== 'object') return false;
+  if (!obj || !obj.data || typeof obj.data !== 'object') return false;
   let changed = false;
-  if (obj.data.account_tips && Object.keys(obj.data.account_tips).length > 0) {
-    obj.data.account_tips = {};
-    changed = true;
+  const tips = obj.data.account_tips;
+  if (tips && typeof tips === 'object' && !Array.isArray(tips)) {
+    for (const _ in tips) {
+      obj.data.account_tips = {};
+      changed = true;
+      break;
+    }
   }
   if (Array.isArray(obj.data.label_tips) && obj.data.label_tips.length > 0) {
     obj.data.label_tips = [];
@@ -296,11 +328,45 @@ function handleVipTips(obj) {
   return changed;
 }
 
+// Resolve route + feature flag in O(1) without compiling RegExps at runtime.
+function resolveRoute(path) {
+  if (path === '/youth/v1/yueku/tab') return CFG.banner ? { type: 'yueku' } : null;
+  if (path === '/youth/v1/account/get_vip_tips') return CFG.widget ? { type: 'vipTips' } : null;
+
+  let slot = null;
+  if (path.startsWith('/ads.service/v2/')) slot = path.slice(16);
+  else if (path.startsWith('/ads.gateway/v2/')) slot = path.slice(16);
+  else if (path.startsWith('/v2/')) slot = path.slice(4);
+  if (!slot) return null;
+
+  switch (slot) {
+    case 'lite_v_splash':
+      return CFG.splash ? { type: 'splash' } : null;
+    case 'lite_v_popup':
+    case 'lite_v_youth_my_page_popup':
+    case 'lite_v_youth_player_popup':
+      return CFG.popup ? { type: 'slot', label: slot } : null;
+    case 'lite_v_youth_home_banner':
+      return CFG.banner ? { type: 'slot', label: slot } : null;
+    case 'lite_v_vip_center':
+    case 'lite_v_youth_player_widget':
+    case 'lite_v_youth_task_center':
+      return CFG.widget ? { type: 'slot', label: slot } : null;
+    case 'lite_v_search_no_focus':
+      return CFG.searchAd ? { type: 'slot', label: slot } : null;
+    default:
+      return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Entrypoint
 // ---------------------------------------------------------------------------
 
 (() => {
+  const route = resolveRoute(PATHNAME);
+  if (!route) return $done({});
+
   const raw = $response && $response.body;
   if (typeof raw !== 'string' || !raw) return $done({});
 
@@ -312,41 +378,28 @@ function handleVipTips(obj) {
   }
 
   let changed = false;
-  // Kugou serves the same ad slots from both `ads.service` and `ads.gateway` (gateway.kugou.com)
-  // and from `/v2/` directly on adservice.kugou.com, so accept every prefix the override matches.
-  const AD_PREFIX = '\\/(?:ads\\.(?:service|gateway)\\/)?v2\\/';
-  const slot = (names) => new RegExp(AD_PREFIX + 'lite_v_(?:' + names + ')$');
-  if (slot('splash').test(URL_PATH)) {
-    changed = handleSplash(obj);
-  } else if (slot('popup|youth_my_page_popup|youth_player_popup').test(URL_PATH)) {
-    changed = handleStandardAdSlot(obj, URL_PATH.split('/').pop(), CFG.popup);
-  } else if (slot('youth_home_banner').test(URL_PATH)) {
-    changed = handleStandardAdSlot(obj, 'lite_v_youth_home_banner', CFG.banner);
-  } else if (slot('vip_center|youth_player_widget|youth_task_center').test(URL_PATH)) {
-    changed = handleStandardAdSlot(obj, URL_PATH.split('/').pop(), CFG.widget);
-  } else if (slot('search_no_focus').test(URL_PATH)) {
-    changed = handleStandardAdSlot(obj, 'lite_v_search_no_focus', CFG.searchAd);
-  } else if (/\/youth\/v1\/yueku\/tab$/.test(URL_PATH)) {
-    changed = handleYuekuTab(obj);
-  } else if (/\/youth\/v1\/account\/get_vip_tips$/.test(URL_PATH)) {
-    changed = handleVipTips(obj);
-  }
+  if (route.type === 'splash') changed = handleSplash(obj);
+  else if (route.type === 'slot') changed = handleStandardAdSlot(obj, route.label);
+  else if (route.type === 'yueku') changed = handleYuekuTab(obj);
+  else if (route.type === 'vipTips') changed = handleVipTips(obj);
 
   $done(changed ? { body: JSON.stringify(obj) } : {});
 })();
 
-    } catch (__err) {
-      console.log('[egern-wrapper] ' + (__err && __err.message ? __err.message : __err));
-      $done({});
-    }
-  });
+  } catch (__err) {
+    console.log('[egern-wrapper] ' + (__err && __err.message ? __err.message : __err));
+    $done({});
+  }
+  const __result = __settled
+    ? __syncResult
+    : await new Promise((__resolve) => { __resolveAsync = __resolve; });
   if (!__result || (__result.body === undefined && __result.headers === undefined && __result.status === undefined)) {
     return;
   }
   if (__hasResp) {
     return {
       status: __result.status !== undefined ? __result.status : ctx.response.status,
-      headers: __cleanHeaders(__result.headers !== undefined ? __result.headers : __respHeaders),
+      headers: __cleanHeaders(__result.headers !== undefined ? __result.headers : __getRespHeaders()),
       body: __result.body !== undefined ? __result.body : __respBody,
     };
   }

@@ -22,8 +22,6 @@ function parseArguments() {
     hideUpload: false,
     debug: false,
   };
-  // Only explicit true/false values override a default; anything else (e.g. an
-  // unsubstituted `${args.x}` placeholder) keeps the built-in default.
   const toBool = (v, def) => {
     if (typeof v === 'boolean') return v;
     const s = String(v).trim().toLowerCase();
@@ -33,11 +31,11 @@ function parseArguments() {
   };
   const applyObj = (obj) => {
     if (!obj || typeof obj !== 'object') return;
-    Object.keys(obj).forEach((k) => {
+    for (const k in obj) {
       if (k in cfg && obj[k] !== '' && obj[k] !== undefined && obj[k] !== null) {
         cfg[k] = toBool(obj[k], cfg[k]);
       }
-    });
+    }
   };
   if (typeof $argument !== 'undefined' && $argument) {
     if (typeof $argument === 'object') {
@@ -45,13 +43,11 @@ function parseArguments() {
     } else if (typeof $argument === 'string') {
       const pairs = $argument.split('&');
       for (let i = 0; i < pairs.length; i++) {
-        const idx = pairs[i].indexOf('=');
+        const pair = pairs[i];
+        const idx = pair.indexOf('=');
         if (idx === -1) continue;
-        const k = pairs[i].slice(0, idx).trim();
-        const v = pairs[i].slice(idx + 1);
-        if (k in cfg) {
-          cfg[k] = toBool(v, cfg[k]);
-        }
+        const k = pair.slice(0, idx).trim();
+        if (k in cfg) cfg[k] = toBool(pair.slice(idx + 1), cfg[k]);
       }
     }
   }
@@ -63,573 +59,1003 @@ function parseArguments() {
 
 const CFG = parseArguments();
 
-const AD_EML_PATTERNS = [
-  'video_display_full',
-  'video_display_carousel',
-  'video_display_button',
-  'video_ads_lockup',
-  'feed_ad_',
-  'banner_text_icon_buttoned_layout',
-  'text_image_button_group_layout',
-  'full_width_square_image_layout',
-  'landscape_image_wide_button_layout',
-  'square_image_layout',
-  'image_text_button',
-  'product_carousel',
-  'shopping_carousel',
-  'shopping_item_card',
-  'brand_video_singleton',
-  'carousel_ad',
-  'display_ad',
-  'ad_badge',
-  'ad_slot',
-  'ad_card',
-  'ad_details',
-  'ad_cta',
-  'ads_',
-  '_ad_',
-  'in_feed_ad',
-  'in_feed_survey',
-  'reel_ad',
-  'statement_banner',
-  'mealbar_promo',
-  'premium_upsell',
-  'promoted',
-  'sponsored',
-  'merchandise',
-  'paid_content',
-];
+// Single pre-compiled regex literal (compiled once at parse time, zero runtime RegExp cost).
+// Matches whole `_`/`.`/`/`-separated tokens so `ads` won't match `uploads_` and `ad` won't match `_add_`.
+const AD_EML_REGEX =
+  /(?:^|[^a-z0-9])(?:video_display_(?:full|carousel|button)|video_ads_lockup|feed_ad|banner_text_icon_buttoned_layout|text_image_button_group_layout|full_width_square_image_layout|landscape_image_wide_button_layout|square_image_layout|image_text_button|product_carousel|shopping_(?:carousel|item_card)|brand_video_singleton|(?:carousel|display|in_feed|reel)_ad|ad_(?:badge|slot|card|details|cta)|ads|ad|in_feed_survey|statement_banner|mealbar_promo|premium_upsell|promoted|sponsored|merchandise|paid_content)(?=[^a-z0-9]|$)/i;
 
-// Known ad renderer protobuf field numbers inside section/item/rich containers
-const AD_RENDERER_FIELDS = new Set([
-  424701016, // adSlotRenderer
-  152873793, // promotedSparklesWebRenderer / promotedSparklesTextSearchRenderer
-  120280839, // compactPromotedItemRenderer
-  55504968,  // displayAdRenderer
-  96907215,  // mealbarPromoRenderer
-  263638641, // statementBannerRenderer
-]);
+// Inline checks avoid Set allocation per invocation in Egern.
+function isAdRendererField(fn) {
+  return (
+    fn === 424701016 || // adSlotRenderer
+    fn === 152873793 || // promotedSparklesWebRenderer / promotedSparklesTextSearchRenderer
+    fn === 120280839 || // compactPromotedItemRenderer
+    fn === 55504968 ||  // displayAdRenderer
+    fn === 96907215 ||  // mealbarPromoRenderer
+    fn === 263638641    // statementBannerRenderer
+  );
+}
 
 // PlayerResponse top-level ad field numbers.
-// Field 42 is NOT an ad field: on current iOS clients (20.x / 21.x) it carries `overlay`
-// (playerControlsOverlayRenderer: quality / captions / loop / help menus). Stripping it
-// broke the player overlay and the watch-page UI around it.
-const PLAYER_AD_FIELDS = new Set([
-  7,  // adPlacements
-  13, // playerAds
-  68, // adSlots
-  69, // adBreakHeartbeatParams
-]);
+// Field 42 is NOT an ad field: on iOS clients (20.x / 21.x) it carries `overlay`.
+function isPlayerAdField(fn) {
+  return fn === 7 || fn === 13 || fn === 68 || fn === 69;
+}
 
-// Top-level NextResponse fields that never hold ads but carry watch-page UI / theme data
-// (forcedTheme, cinematic container colors, ...). Rewriting anything inside them can
-// leave parts of the watch page rendered with the wrong (dark) theme, so leave them as is.
-const NEXT_UI_FIELDS = new Set([
-  14, // playerOverlays
-  16, // videoReporting
-  25, // engagementPanels (comments / description / transcript)
-  44, // pageVisualEffects (cinematicContainerRenderer)
-]);
+// Top-level NextResponse fields carrying watch-page UI / theme data that never hold ads.
+function isNextUiField(fn) {
+  return fn === 14 || fn === 16 || fn === 25 || fn === 44;
+}
 
-// Reads a protobuf varint (up to 10 bytes). Values above 2^53 (e.g. negative int32/int64,
-// which are always 10 bytes) lose precision but still advance `pos` correctly; only
-// truncated or over-long (>10 byte) varints are reported as -1.
+// ---------------------------------------------------------------------------
+// Zero-allocation protobuf primitives
+// ---------------------------------------------------------------------------
+
+// Cursor updated by readVarint / skipVarint (avoids allocating [val, pos] tuples).
+let _vp = 0;
+
+// Reads a protobuf varint (up to 10 bytes). Returns -1 on error.
 function readVarint(buf, pos, end) {
-  let res = 0;
-  let shift = 0;
-  for (let i = 0; i < 10 && pos < end; i++) {
-    const b = buf[pos++];
-    res += (b & 0x7f) * Math.pow(2, shift);
-    if ((b & 0x80) === 0) return [res, pos];
-    shift += 7;
+  if (pos >= end) return -1;
+  let b = buf[pos++];
+  if (b < 0x80) {
+    _vp = pos;
+    return b;
   }
-  return [-1, pos];
-}
-
-function encodeVarint(val) {
-  const out = [];
-  let v = val;
-  while (v >= 0x80) {
-    out.push((v % 0x80) | 0x80);
-    v = Math.floor(v / 0x80);
+  let res = b & 0x7f;
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 7;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
   }
-  out.push(v);
-  return out;
-}
-
-function makeTag(fieldNumber, wireType) {
-  return fieldNumber * 8 + wireType;
-}
-
-function encodeVarintField(fieldNumber, value) {
-  const tb = encodeVarint(makeTag(fieldNumber, 0));
-  const vb = encodeVarint(value);
-  const out = new Uint8Array(tb.length + vb.length);
-  out.set(tb, 0);
-  out.set(vb, tb.length);
-  return out;
-}
-
-function encodeLengthDelimited(tag, payload) {
-  const tagBytes = encodeVarint(tag);
-  const lenBytes = encodeVarint(payload.length);
-  const out = new Uint8Array(tagBytes.length + lenBytes.length + payload.length);
-  out.set(tagBytes, 0);
-  out.set(lenBytes, tagBytes.length);
-  out.set(payload, tagBytes.length + lenBytes.length);
-  return out;
-}
-
-function parseFields(buf, start, end) {
-  const fields = [];
-  let pos = start;
-  while (pos < end) {
-    const rawStart = pos;
-    const [tag, p1] = readVarint(buf, pos, end);
-    if (tag <= 0 || p1 > end) return null;
-    const fn = Math.floor(tag / 8);
-    const wt = tag & 7;
-    if (fn === 0 || fn > 600000000) return null;
-    pos = p1;
-    let valStart = pos;
-    let valEnd = pos;
-    if (wt === 0) {
-      const [v, p2] = readVarint(buf, pos, end);
-      if (v < 0 || p2 > end) return null;
-      valEnd = p2;
-      pos = p2;
-    } else if (wt === 1) {
-      pos += 8;
-      if (pos > end) return null;
-      valEnd = pos;
-    } else if (wt === 2) {
-      const [len, p2] = readVarint(buf, pos, end);
-      if (len < 0 || p2 + len > end) return null;
-      valStart = p2;
-      valEnd = p2 + len;
-      pos = valEnd;
-    } else if (wt === 5) {
-      pos += 4;
-      if (pos > end) return null;
-      valEnd = pos;
-    } else {
-      return null;
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 14;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
+  }
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 21;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
+  }
+  // 5..10 bytes (values >= 2^28, including 10-byte negative int32/int64)
+  let mult = 268435456; // 2^28
+  for (let i = 4; i < 10; i++) {
+    if (pos >= end) return -1;
+    b = buf[pos++];
+    if (i === 9 && b > 1) return -1;
+    res += (b & 0x7f) * mult;
+    if (b < 0x80) {
+      _vp = pos;
+      return res;
     }
-    fields.push({ fn, wt, tag, rawStart, rawEnd: pos, valStart, valEnd });
+    mult *= 128;
   }
-  return pos === end ? fields : null;
+  return -1;
 }
 
-function concatParts(parts) {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) total += parts[i].length;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < parts.length; i++) {
-    out.set(parts[i], offset);
-    offset += parts[i].length;
+// Fast varint skip for wt===0 when value is not needed. Returns new pos or -1.
+function skipVarint(buf, pos, end) {
+  const limit = pos + 10 < end ? pos + 10 : end;
+  let p = pos;
+  while (p < limit) {
+    const b = buf[p++];
+    if (b < 0x80) return p === pos + 10 && b > 1 ? -1 : p;
   }
+  return -1;
+}
+
+// Reads a 32-bit unsigned protobuf tag (max 5 bytes). Returns -1 on error.
+function readTag(buf, pos, end) {
+  if (pos >= end) return -1;
+  let b = buf[pos++];
+  if (b < 0x80) {
+    _vp = pos;
+    return b;
+  }
+  let res = b & 0x7f;
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 7;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
+  }
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 14;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
+  }
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  res |= (b & 0x7f) << 21;
+  if (b < 0x80) {
+    _vp = pos;
+    return res;
+  }
+  if (pos >= end) return -1;
+  b = buf[pos++];
+  if (b >= 0x80 || b > 0x0f) return -1;
+  _vp = pos;
+  return res + b * 268435456;
+}
+
+function varintSize(v) {
+  if (v < 0x80) return 1;
+  if (v < 0x4000) return 2;
+  if (v < 0x200000) return 3;
+  if (v < 0x10000000) return 4;
+  return 5;
+}
+
+function writeVarintTo(out, off, v) {
+  while (v >= 0x80) {
+    out[off++] = (v & 0x7f) | 0x80;
+    v = Math.floor(v / 128);
+  }
+  out[off++] = v;
+  return off;
+}
+
+function makeLenHeader(tag, payloadLen) {
+  const tLen = varintSize(tag);
+  const lLen = varintSize(payloadLen);
+  const hdr = new Uint8Array(tLen + lLen);
+  const off = writeVarintTo(hdr, 0, tag);
+  writeVarintTo(hdr, off, payloadLen);
+  return hdr;
+}
+
+// Single-allocation materializer for nested chunk trees ({ parts, len } | Uint8Array).
+function writeChunkTree(out, off, parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p instanceof Uint8Array) {
+      out.set(p, off);
+      off += p.length;
+    } else {
+      off = writeChunkTree(out, off, p.parts);
+    }
+  }
+  return off;
+}
+
+function materialize(node) {
+  const out = new Uint8Array(node.len);
+  writeChunkTree(out, 0, node.parts);
   return out;
+}
+
+function pushSlice(node, buf, s, e) {
+  if (e > s) {
+    node.parts.push(buf.subarray(s, e));
+    node.len += e - s;
+  }
+}
+
+function pushBytes(node, bytes) {
+  node.parts.push(bytes);
+  node.len += bytes.length;
+}
+
+function pushWrapped(node, tag, child) {
+  const hdr = makeLenHeader(tag, child.len);
+  node.parts.push(hdr);
+  node.parts.push(child);
+  node.len += hdr.length + child.len;
+}
+
+function bytesEqual(buf, start, end, target) {
+  if (end - start !== target.length) return false;
+  for (let i = 0; i < target.length; i++) {
+    if (buf[start + i] !== target[i]) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fast SIMD-assisted ASCII byte search with rare-byte anchoring & O(1) amortized cursor
+// ---------------------------------------------------------------------------
+
+function matchAsciiAt(buf, pos, str) {
+  for (let i = 0; i < str.length; i++) {
+    if (buf[pos + i] !== str.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function findAsciiAnchored(buf, from, end, needle, anchorIdx) {
+  const nLen = needle.length;
+  if (end - from < nLen) return -1;
+  const anchorByte = needle.charCodeAt(anchorIdx);
+  const maxAnchor = end - nLen + anchorIdx;
+  let searchFrom = from + anchorIdx;
+  while (searchFrom <= maxAnchor) {
+    const idx = buf.indexOf(anchorByte, searchFrom);
+    if (idx === -1 || idx > maxAnchor) return -1;
+    const base = idx - anchorIdx;
+    let ok = true;
+    for (let j = 0; j < nLen; j++) {
+      if (j !== anchorIdx && buf[base + j] !== needle.charCodeAt(j)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return base;
+    searchFrom = idx + 1;
+  }
+  return -1;
 }
 
 function bytesContainAscii(buf, start, end, needle) {
-  const nLen = needle.length;
-  const limit = end - nLen;
-  if (limit < start) return false;
-  const first = needle.charCodeAt(0);
-  for (let i = start; i <= limit; i++) {
-    if (buf[i] === first) {
-      let ok = true;
-      for (let j = 1; j < nLen; j++) {
-        if (buf[i + j] !== needle.charCodeAt(j)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) return true;
+  return findAsciiAnchored(buf, start, end, needle, 0) !== -1;
+}
+
+function findPagead(buf, from, end) {
+  if (end - from < 13) return -1;
+  const maxAnchor = end - 11; // 2 bytes before 'g' + 10 bytes after ('ead/adview')
+  let searchFrom = from + 2;
+  while (searchFrom <= maxAnchor) {
+    const idx = buf.indexOf(0x67, searchFrom); // 'g' at offset 2 of 'pagead/'
+    if (idx === -1 || idx > maxAnchor) return -1;
+    if (
+      buf[idx - 2] === 0x70 && // p
+      buf[idx - 1] === 0x61 && // a
+      buf[idx + 1] === 0x65 && // e
+      buf[idx + 2] === 0x61 && // a
+      buf[idx + 3] === 0x64 && // d
+      buf[idx + 4] === 0x2f    // /
+    ) {
+      const next = buf[idx + 5];
+      if (next === 0x61 && idx + 11 <= end && matchAsciiAt(buf, idx + 6, 'dview')) return idx - 2;
+      if (next === 0x69 && idx + 16 <= end && matchAsciiAt(buf, idx + 6, 'nteraction')) return idx - 2;
     }
+    searchFrom = idx + 1;
+  }
+  return -1;
+}
+
+function findShortsKw(buf, from, end) {
+  if (end - from < 12) return -1;
+  const maxAnchor = end - 6;
+  let searchFrom = from + 6;
+  while (searchFrom <= maxAnchor) {
+    const idx = buf.indexOf(0x5f, searchFrom); // '_' at offset 6 of 'shorts_'
+    if (idx === -1 || idx > maxAnchor) return -1;
+    if (
+      buf[idx - 6] === 0x73 && // s
+      buf[idx - 5] === 0x68 && // h
+      buf[idx - 4] === 0x6f && // o
+      buf[idx - 3] === 0x72 && // r
+      buf[idx - 2] === 0x74 && // t
+      buf[idx - 1] === 0x73    // s
+    ) {
+      const next = buf[idx + 1];
+      if (next === 0x73 && idx + 6 <= end && matchAsciiAt(buf, idx + 2, 'helf')) return idx - 6;
+      if (next === 0x6c && idx + 11 <= end && matchAsciiAt(buf, idx + 2, 'ockup.eml')) return idx - 6;
+      if (next === 0x76 && idx + 15 <= end && matchAsciiAt(buf, idx + 2, 'ideo_cell.eml')) return idx - 6;
+    }
+    searchFrom = idx + 1;
+  }
+  return -1;
+}
+
+// Monotonic keyword cursor over a buffer: each keyword scans the buffer at most ONCE total,
+// turning per-card keyword checks into O(1) integer comparisons.
+function createKeywordIndex(buf, start, end, checkShorts) {
+  return {
+    buf,
+    end,
+    checkShorts,
+    pagead: findPagead(buf, start, end),
+    gsynd: findAsciiAnchored(buf, start, end, 'googlesyndication.com', 7),
+    adBadge: findAsciiAnchored(buf, start, end, 'ad_badge.eml', 2),
+    shorts: checkShorts ? findShortsKw(buf, start, end) : -1,
+  };
+}
+
+function keywordIndexHits(ki, start, end) {
+  if (ki.pagead !== -1) {
+    if (ki.pagead < start) ki.pagead = findPagead(ki.buf, start, ki.end);
+    if (ki.pagead !== -1 && ki.pagead + 13 <= end) return true;
+  }
+  if (ki.gsynd !== -1) {
+    if (ki.gsynd < start) ki.gsynd = findAsciiAnchored(ki.buf, start, ki.end, 'googlesyndication.com', 7);
+    if (ki.gsynd !== -1 && ki.gsynd + 21 <= end) return true;
+  }
+  if (ki.adBadge !== -1) {
+    if (ki.adBadge < start) ki.adBadge = findAsciiAnchored(ki.buf, start, ki.end, 'ad_badge.eml', 2);
+    if (ki.adBadge !== -1 && ki.adBadge + 12 <= end) return true;
+  }
+  if (ki.shorts !== -1) {
+    if (ki.shorts < start) ki.shorts = findShortsKw(ki.buf, start, ki.end);
+    if (ki.shorts !== -1 && ki.shorts + 12 <= end) return true;
   }
   return false;
 }
 
-function readAsciiString(buf, start, end) {
-  if (end <= start || end - start > 256) return null;
-  let s = '';
+function containsFilteredKeyword(buf, start, end, ignoreShorts) {
+  const span = end - start;
+  if (span < 12) return false;
+  if (findPagead(buf, start, end) !== -1) return true;
+  if (span >= 21 && findAsciiAnchored(buf, start, end, 'googlesyndication.com', 7) !== -1) return true;
+  if (findAsciiAnchored(buf, start, end, 'ad_badge.eml', 2) !== -1) return true;
+  if (CFG.hideShorts && !ignoreShorts && findShortsKw(buf, start, end) !== -1) return true;
+  return false;
+}
+
+// Fast check for '.eml' (0x2e 0x65 0x6d 0x6c) inside a short ASCII string (<=256 bytes)
+// before decoding to JS string and running AD_EML_REGEX.
+function isAdEmlBytes(buf, start, end) {
+  const len = end - start;
+  if (len < 5 || len > 256) return false;
+  let hasEml = false;
   for (let i = start; i < end; i++) {
     const b = buf[i];
-    if (b < 32 || b > 126) return null;
-    s += String.fromCharCode(b);
+    if (b < 32 || b > 126) return false;
+    if (
+      !hasEml &&
+      b === 0x2e &&
+      i + 3 < end &&
+      buf[i + 1] === 0x65 &&
+      buf[i + 2] === 0x6d &&
+      buf[i + 3] === 0x6c
+    ) {
+      hasEml = true;
+    }
   }
-  return s;
-}
-
-// Each pattern must match whole `_`/`.`/`/`-separated tokens, so e.g. `ads_` no longer
-// matches `uploads_` / `downloads_` / `threads_`, and `_ad_` no longer matches `_add_`.
-const AD_EML_REGEXES = AD_EML_PATTERNS.map((p) => {
-  const core = p.replace(/^_+|_+$/g, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp('(^|[^a-z0-9])' + core + '(?=[^a-z0-9]|$)');
-});
-
-function isAdEmlString(str) {
-  if (!str) return false;
-  const lower = str.toLowerCase();
-  for (let i = 0; i < AD_EML_REGEXES.length; i++) {
-    if (AD_EML_REGEXES[i].test(lower)) return true;
-  }
-  return false;
-}
-
-// Byte-level keyword scan for ad tracking URLs / ad badges (and Shorts when hideShorts is on).
-function containsFilteredKeyword(buf, start, end) {
-  return (
-    bytesContainAscii(buf, start, end, 'pagead/adview') ||
-    bytesContainAscii(buf, start, end, 'pagead/interaction') ||
-    bytesContainAscii(buf, start, end, 'googlesyndication.com') ||
-    bytesContainAscii(buf, start, end, 'ad_badge.eml') ||
-    (CFG.hideShorts &&
-      (bytesContainAscii(buf, start, end, 'shorts_video_cell.eml') ||
-        bytesContainAscii(buf, start, end, 'shorts_lockup.eml') ||
-        bytesContainAscii(buf, start, end, 'shorts_shelf')))
-  );
+  if (!hasEml) return false;
+  const str = String.fromCharCode.apply(null, buf.subarray(start, end));
+  return AD_EML_REGEX.test(str);
 }
 
 /**
  * Checks whether an elementRenderer (153515154) or its wrapper message is an ad (or Shorts if hideShorts is on).
- *
- * `parentScanned` is set on recursive calls: a child's byte range lies inside its parent's,
- * so once the parent's keyword scan found nothing the child's scan cannot match either.
- * Skipping it keeps the check linear in the message size instead of O(size x depth).
+ * Zero-allocation streaming protobuf walk.
  */
-function isFilteredElement(buf, start, end, depth, parentScanned) {
+function isFilteredElement(buf, start, end, depth, parentScanned, ignoreShorts, kwIndex) {
   if (depth > 6) return false;
-  if (!parentScanned && containsFilteredKeyword(buf, start, end)) return true;
-  const fields = parseFields(buf, start, end);
-  if (!fields) return false;
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (AD_RENDERER_FIELDS.has(f.fn)) return true;
-    if (f.wt !== 2) continue;
-    if (f.fn === 1 && depth >= 2) {
-      const s = readAsciiString(buf, f.valStart, f.valEnd);
-      if (s && s.indexOf('.eml') !== -1 && isAdEmlString(s)) return true;
+  if (!parentScanned) {
+    if (kwIndex) {
+      if (keywordIndexHits(kwIndex, start, end)) return true;
+    } else if (containsFilteredKeyword(buf, start, end, ignoreShorts)) {
+      return true;
     }
-    if (
-      f.fn === 153515154 ||
-      f.fn === 172660663 ||
-      f.fn === 168777401 ||
-      f.fn === 172035250 ||
-      f.fn === 183314536 ||
-      f.fn === 1 ||
-      f.fn === 2 ||
-      f.fn === 3
-    ) {
-      if (isFilteredElement(buf, f.valStart, f.valEnd, depth + 1, true)) return true;
+  }
+
+  let pos = start;
+  while (pos < end) {
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return false;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return false;
+    pos = _vp;
+
+    if (isAdRendererField(fn)) return true;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return false;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return false;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return false;
+      const valStart = _vp;
+      const valEnd = valStart + len;
+      pos = valEnd;
+
+      if (fn === 1 && depth >= 2 && isAdEmlBytes(buf, valStart, valEnd)) {
+        return true;
+      }
+      if (
+        len >= 2 &&
+        (fn === 153515154 ||
+          fn === 172660663 ||
+          fn === 168777401 ||
+          fn === 172035250 ||
+          fn === 183314536 ||
+          fn === 1 ||
+          fn === 2 ||
+          fn === 3)
+      ) {
+        if (isFilteredElement(buf, valStart, valEnd, depth + 1, true, ignoreShorts)) return true;
+      }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return false;
+    } else {
+      return false;
     }
   }
   return false;
 }
 
-// Pre-encoded protobuf blobs for Background Playback & Picture-in-Picture (PiP)
-const BG_PLAY_FIELD = encodeLengthDelimited(
-  makeTag(11, 2),
-  encodeLengthDelimited(makeTag(64657230, 2), encodeVarintField(1, 1))
-);
-const PIP_ACTIVE_FIELD = encodeLengthDelimited(
-  makeTag(21, 2),
-  encodeLengthDelimited(makeTag(151635310, 2), encodeVarintField(1, 1))
-);
+// Pre-encoded protobuf blobs for Background Playback & Picture-in-Picture (PiP):
+//   BG_PLAY_FIELD:    field 11 -> field 64657230 -> field 1 = 1
+//   PIP_ACTIVE_FIELD: field 21 -> field 151635310 -> field 1 = 1
+const BG_PLAY_FIELD = new Uint8Array([0x5a, 0x08, 0xf2, 0xf4, 0xd2, 0xf6, 0x01, 0x02, 0x08, 0x01]);
+const PIP_ACTIVE_FIELD = new Uint8Array([0xaa, 0x01, 0x08, 0xf2, 0xd6, 0xb8, 0xc2, 0x04, 0x02, 0x08, 0x01]);
+const VARINT_F1_1 = new Uint8Array([0x08, 0x01]);
+
+/**
+ * Patches field 21 (pictureInPicture) -> 151635310 -> 1 = 1 if needed.
+ * Returns replacement bytes for the entire field 21, or null if already active.
+ */
+function patchPipField(buf, fTag, start, end) {
+  // Check if field 21 contains a single sub-field 151635310 (wt=2)
+  const tag = readTag(buf, start, end);
+  if (tag <= 0 || Math.floor(tag / 8) !== 151635310 || (tag & 7) !== 2) return null;
+  const len = readVarint(buf, _vp, end);
+  if (len < 0 || _vp + len !== end) return null;
+
+  const innerStart = _vp;
+  const innerEnd = end;
+  let pos = innerStart;
+  let activeOk = false;
+  let pipModified = false;
+  let parts = null;
+  let lastCopied = innerStart;
+
+  while (pos < innerEnd) {
+    const rawStart = pos;
+    const itag = readTag(buf, pos, innerEnd);
+    if (itag <= 0) return null;
+    const ifn = Math.floor(itag / 8);
+    const iwt = itag & 7;
+    if (ifn === 0 || ifn > 536870911) return null;
+    pos = _vp;
+
+    if (iwt === 0) {
+      const v = readVarint(buf, pos, innerEnd);
+      if (v < 0) return null;
+      pos = _vp;
+      if (ifn === 1) {
+        activeOk = true;
+        if (v !== 1) {
+          if (!parts) parts = [];
+          if (rawStart > lastCopied) parts.push(buf.subarray(lastCopied, rawStart));
+          parts.push(VARINT_F1_1);
+          lastCopied = pos;
+          pipModified = true;
+        }
+      }
+    } else if (iwt === 1) {
+      pos += 8;
+      if (pos > innerEnd) return null;
+    } else if (iwt === 2) {
+      const ilen = readVarint(buf, pos, innerEnd);
+      if (ilen < 0 || ilen > innerEnd - _vp) return null;
+      pos = _vp + ilen;
+    } else if (iwt === 5) {
+      pos += 4;
+      if (pos > innerEnd) return null;
+    } else {
+      return null;
+    }
+  }
+
+  if (!activeOk) {
+    if (!parts) parts = [];
+    if (innerEnd > lastCopied) parts.push(buf.subarray(lastCopied, innerEnd));
+    parts.push(VARINT_F1_1);
+    lastCopied = innerEnd;
+    pipModified = true;
+  }
+
+  if (!pipModified) return null;
+  if (innerEnd > lastCopied) parts.push(buf.subarray(lastCopied, innerEnd));
+  const innerNode = { parts, len: 0 };
+  for (let i = 0; i < parts.length; i++) innerNode.len += parts[i].length;
+  const wrapNode = { parts: [], len: 0 };
+  pushWrapped(wrapNode, tag, innerNode);
+  const outerNode = { parts: [], len: 0 };
+  pushWrapped(outerNode, fTag, wrapNode);
+  return materialize(outerNode);
+}
 
 /**
  * Unlocks Background Playback (field 11 -> 64657230 -> 1=1) and PiP (field 21 -> 151635310 -> 1=1)
  * inside PlayerResponse.playabilityStatus (field 2).
  */
 function enhancePlayabilityStatus(buf, start, end) {
-  const fields = parseFields(buf, start, end);
-  if (!fields) return null;
-
-  let modified = false;
+  let pos = start;
   let hasBg = false;
   let hasPip = false;
-  const parts = [];
+  let node = null;
+  let lastCopied = start;
 
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (f.fn === 11 && f.wt === 2) {
-      hasBg = true;
-      parts.push(BG_PLAY_FIELD);
-      modified = true;
-      continue;
-    }
-    if (f.fn === 21 && f.wt === 2) {
-      hasPip = true;
-      // Check if 151635310 -> 1 is already 1; if not, patch it
-      const pipWrap = parseFields(buf, f.valStart, f.valEnd);
-      if (pipWrap && pipWrap.length === 1 && pipWrap[0].fn === 151635310 && pipWrap[0].wt === 2) {
-        const inner = parseFields(buf, pipWrap[0].valStart, pipWrap[0].valEnd);
-        if (inner) {
-          let activeOk = false;
-          const innerParts = [];
-          for (let j = 0; j < inner.length; j++) {
-            if (inner[j].fn === 1 && inner[j].wt === 0) {
-              const [v] = readVarint(buf, inner[j].valStart, inner[j].valEnd);
-              if (v === 1) {
-                activeOk = true;
-                innerParts.push(buf.subarray(inner[j].rawStart, inner[j].rawEnd));
-              } else {
-                innerParts.push(encodeVarintField(1, 1));
-                modified = true;
-              }
-            } else {
-              innerParts.push(buf.subarray(inner[j].rawStart, inner[j].rawEnd));
-            }
-          }
-          if (!activeOk) {
-            innerParts.push(encodeVarintField(1, 1));
-            modified = true;
-          }
-          if (modified) {
-            const newInner = encodeLengthDelimited(pipWrap[0].tag, concatParts(innerParts));
-            parts.push(encodeLengthDelimited(f.tag, newInner));
-            continue;
-          }
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+
+      if (fn === 11) {
+        hasBg = true;
+        if (!bytesEqual(buf, rawStart, pos, BG_PLAY_FIELD)) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushBytes(node, BG_PLAY_FIELD);
+          lastCopied = pos;
+        }
+      } else if (fn === 21) {
+        hasPip = true;
+        const patched = patchPipField(buf, tag, valStart, pos);
+        if (patched) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushBytes(node, patched);
+          lastCopied = pos;
         }
       }
-      parts.push(buf.subarray(f.rawStart, f.rawEnd));
-      continue;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
 
   if (!hasBg) {
-    parts.push(BG_PLAY_FIELD);
-    modified = true;
+    if (!node) node = { parts: [], len: 0 };
+    pushSlice(node, buf, lastCopied, end);
+    lastCopied = end;
+    pushBytes(node, BG_PLAY_FIELD);
   }
   if (!hasPip) {
-    parts.push(PIP_ACTIVE_FIELD);
-    modified = true;
+    if (!node) node = { parts: [], len: 0 };
+    pushSlice(node, buf, lastCopied, end);
+    lastCopied = end;
+    pushBytes(node, PIP_ACTIVE_FIELD);
   }
 
-  return modified ? concatParts(parts) : null;
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
 }
 
 /**
  * Strips PlayerResponse ad fields (7, 13, 68, 69) and optionally unlocks bgPlay/PiP.
  */
 function filterPlayerResponse(buf, start, end, stats) {
-  const fields = parseFields(buf, start, end);
-  if (!fields) return { modified: false, bytes: null };
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (PLAYER_AD_FIELDS.has(f.fn)) {
-      stats.removed++;
-      modified = true;
+  let pos = start;
+  let node = null;
+  let lastCopied = start;
+  let removed = 0;
+  let enhanced = false;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    let valStart = pos;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      valStart = _vp;
+      pos = valStart + len;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
+    }
+
+    if (isPlayerAdField(fn)) {
+      if (!node) node = { parts: [], len: 0 };
+      pushSlice(node, buf, lastCopied, rawStart);
+      lastCopied = pos;
+      removed++;
       continue;
     }
-    if (CFG.bgPlay && f.fn === 2 && f.wt === 2) {
-      const enhanced = enhancePlayabilityStatus(buf, f.valStart, f.valEnd);
-      if (enhanced) {
-        stats.enhanced = true;
-        modified = true;
-        parts.push(encodeLengthDelimited(f.tag, enhanced));
-        continue;
+
+    if (CFG.bgPlay && fn === 2 && wt === 2) {
+      const enh = enhancePlayabilityStatus(buf, valStart, pos);
+      if (enh) {
+        if (!node) node = { parts: [], len: 0 };
+        pushSlice(node, buf, lastCopied, rawStart);
+        pushWrapped(node, tag, enh);
+        lastCopied = pos;
+        enhanced = true;
       }
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  if (!modified) return { modified: false, bytes: null };
-  return { modified: true, bytes: concatParts(parts) };
+
+  if (!node) return null;
+  stats.removed += removed;
+  if (enhanced) stats.enhanced = true;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
 }
 
 /**
  * Recursively filters feed / search / watch-next protobuf containers.
- * Skips top-level ResponseContext (1) and frameworkUpdates (777) for speed, plus any
- * top-level field listed in `topSkip` (e.g. NEXT_UI_FIELDS for watch-next responses).
+ * Returns a chunk tree { parts, len } (zero intermediate copying), 'EMPTY', or null.
  */
-function filterFeedMessage(buf, start, end, currentFn, depth, stats, topSkip) {
+function filterFeedMessage(buf, start, end, currentFn, depth, stats, skipNextUi, kwIndex) {
   if (depth > 12) return null;
-  const fields = parseFields(buf, start, end);
-  if (!fields) return null;
+  if (depth === 0 && !kwIndex) {
+    kwIndex = createKeywordIndex(buf, start, end, CFG.hideShorts);
+  }
 
-  let modified = false;
-  const parts = [];
+  let pos = start;
+  let node = null;
+  let lastCopied = start;
   let keptItemCount = 0;
   let droppedItemCount = 0;
+  let localRemoved = 0;
 
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
 
-    if (depth === 0 && (f.fn === 1 || f.fn === 777 || (topSkip && topSkip.has(f.fn)))) {
-      parts.push(buf.subarray(f.rawStart, f.rawEnd));
+    let valStart = pos;
+    let valLen = 0;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      valLen = readVarint(buf, pos, end);
+      if (valLen < 0 || valLen > end - _vp) return null;
+      valStart = _vp;
+      pos = valStart + valLen;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
+    }
+
+    if (depth === 0 && (fn === 1 || fn === 777 || (skipNextUi && isNextUiField(fn)))) {
       continue;
     }
 
-    if (AD_RENDERER_FIELDS.has(f.fn)) {
-      modified = true;
-      stats.removed++;
+    if (isAdRendererField(fn)) {
+      if (!node) node = { parts: [], len: 0 };
+      pushSlice(node, buf, lastCopied, rawStart);
+      lastCopied = pos;
+      localRemoved++;
       continue;
     }
 
     // Inside itemSectionRenderer (50195462), field 1 is repeated ItemSectionContent
-    if (currentFn === 50195462 && f.fn === 1 && f.wt === 2) {
-      if (isFilteredElement(buf, f.valStart, f.valEnd, 0)) {
-        modified = true;
+    if (currentFn === 50195462 && fn === 1 && wt === 2) {
+      if (isFilteredElement(buf, valStart, pos, 0, false, false, kwIndex)) {
+        if (!node) node = { parts: [], len: 0 };
+        pushSlice(node, buf, lastCopied, rawStart);
+        lastCopied = pos;
         droppedItemCount++;
-        stats.removed++;
+        localRemoved++;
         continue;
       }
       keptItemCount++;
-      parts.push(buf.subarray(f.rawStart, f.rawEnd));
       continue;
     }
 
-    if (f.wt === 2 && f.valEnd - f.valStart >= 16) {
-      if (f.fn === 153515154) {
-        if (isFilteredElement(buf, f.valStart, f.valEnd, 1)) {
-          modified = true;
-          stats.removed++;
-          continue;
+    if (wt === 2 && valLen >= 16) {
+      if (fn === 153515154) {
+        if (isFilteredElement(buf, valStart, pos, 1, false, false, kwIndex)) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          lastCopied = pos;
+          localRemoved++;
         }
-        parts.push(buf.subarray(f.rawStart, f.rawEnd));
         continue;
       }
 
-      const subResult = filterFeedMessage(buf, f.valStart, f.valEnd, f.fn, depth + 1, stats);
+      const subResult = filterFeedMessage(buf, valStart, pos, fn, depth + 1, stats, false, kwIndex);
       if (subResult === 'EMPTY') {
-        modified = true;
+        if (!node) node = { parts: [], len: 0 };
+        pushSlice(node, buf, lastCopied, rawStart);
+        lastCopied = pos;
         continue;
       }
       if (subResult) {
-        modified = true;
-        parts.push(encodeLengthDelimited(f.tag, subResult));
-        continue;
+        if (!node) node = { parts: [], len: 0 };
+        pushSlice(node, buf, lastCopied, rawStart);
+        pushWrapped(node, tag, subResult);
+        lastCopied = pos;
       }
     }
-
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
+
+  stats.removed += localRemoved;
 
   if (currentFn === 50195462 && droppedItemCount > 0 && keptItemCount === 0) {
     return 'EMPTY';
   }
-  if (modified && parts.length === 0) {
-    return 'EMPTY';
-  }
-  return modified ? concatParts(parts) : null;
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  if (node.len === 0) return 'EMPTY';
+  return node;
 }
 
 /**
  * Filters /youtubei/v1/guide bottom pivotBar items (FEshorts / FEuploads).
  */
 function filterPivotBar(buf, start, end, stats) {
-  const fields = parseFields(buf, start, end);
-  if (!fields) return null;
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (f.fn === 1 && f.wt === 2) {
-      const dropShorts = CFG.hideShorts && bytesContainAscii(buf, f.valStart, f.valEnd, 'FEshorts');
-      const dropUpload = CFG.hideUpload && bytesContainAscii(buf, f.valStart, f.valEnd, 'FEuploads');
-      if (dropShorts || dropUpload) {
-        modified = true;
-        stats.removed++;
-        continue;
+  let pos = start;
+  let node = null;
+  let lastCopied = start;
+  let removed = 0;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 1) {
+        const dropShorts = CFG.hideShorts && bytesContainAscii(buf, valStart, pos, 'FEshorts');
+        const dropUpload = CFG.hideUpload && bytesContainAscii(buf, valStart, pos, 'FEuploads');
+        if (dropShorts || dropUpload) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          lastCopied = pos;
+          removed++;
+        }
       }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  return modified ? concatParts(parts) : null;
+
+  if (!node) return null;
+  stats.removed += removed;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
+}
+
+function filterGuideContainer(buf, start, end, stats) {
+  let pos = start;
+  let node = null;
+  let lastCopied = start;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 117866661) {
+        const pb = filterPivotBar(buf, valStart, pos, stats);
+        if (pb) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, tag, pb);
+          lastCopied = pos;
+        }
+      }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
+    }
+  }
+
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
 }
 
 function filterGuideResponse(buf, stats) {
   if (!CFG.hideShorts && !CFG.hideUpload) return null;
-  const fields = parseFields(buf, 0, buf.length);
-  if (!fields) return null;
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if ((f.fn === 4 || f.fn === 6) && f.wt === 2) {
-      const sub = parseFields(buf, f.valStart, f.valEnd);
-      if (sub) {
-        let subMod = false;
-        const subParts = [];
-        for (let j = 0; j < sub.length; j++) {
-          const sf = sub[j];
-          if (sf.fn === 117866661 && sf.wt === 2) {
-            const pb = filterPivotBar(buf, sf.valStart, sf.valEnd, stats);
-            if (pb) {
-              subMod = true;
-              subParts.push(encodeLengthDelimited(sf.tag, pb));
-              continue;
-            }
-          }
-          subParts.push(buf.subarray(sf.rawStart, sf.rawEnd));
-        }
-        if (subMod) {
-          modified = true;
-          parts.push(encodeLengthDelimited(f.tag, concatParts(subParts)));
-          continue;
+  let pos = 0;
+  const end = buf.length;
+  let node = null;
+  let lastCopied = 0;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 4 || fn === 6) {
+        const sub = filterGuideContainer(buf, valStart, pos, stats);
+        if (sub) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, tag, sub);
+          lastCopied = pos;
         }
       }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  return modified ? concatParts(parts) : null;
+
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return materialize(node);
 }
 
 /**
  * Filters ReelItemWatchResponse. Field 4 is the embedded PlayerResponse; field 3 is the
- * Shorts `overlay` (3 -> 139970731 reelPlayerOverlayRenderer) and must be left untouched.
+ * Shorts `overlay` and must be left untouched.
  */
 function filterReelItemWatch(buf, stats) {
-  const fields = parseFields(buf, 0, buf.length);
-  if (!fields) return null;
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (f.fn === 4 && f.wt === 2) {
-      const pr = filterPlayerResponse(buf, f.valStart, f.valEnd, stats);
-      if (pr.modified) {
-        parts.push(encodeLengthDelimited(f.tag, pr.bytes));
-        modified = true;
-        continue;
+  let pos = 0;
+  const end = buf.length;
+  let node = null;
+  let lastCopied = 0;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 4) {
+        const pr = filterPlayerResponse(buf, valStart, pos, stats);
+        if (pr) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, tag, pr);
+          lastCopied = pos;
+        }
       }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  return modified ? concatParts(parts) : null;
+
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return materialize(node);
 }
 
 /**
- * True when a ReelWatchSequence entry is flagged as an ad:
- * entry -> command (1) -> reelWatchEndpoint (139608561) -> adClientParams (16) -> isAd (1).
+ * Zero-allocation check for ReelWatchSequence ad flag:
+ * entry -> command (1) -> reelWatchEndpoint (139608561) -> adClientParams (16) -> isAd (1) > 0.
  */
-function isReelAdEntry(buf, start, end) {
-  const entry = parseFields(buf, start, end);
-  if (!entry) return false;
-  for (let i = 0; i < entry.length; i++) {
-    if (entry[i].fn !== 1 || entry[i].wt !== 2) continue;
-    const cmd = parseFields(buf, entry[i].valStart, entry[i].valEnd);
-    if (!cmd) continue;
-    for (let j = 0; j < cmd.length; j++) {
-      if (cmd[j].fn !== 139608561 || cmd[j].wt !== 2) continue;
-      const ep = parseFields(buf, cmd[j].valStart, cmd[j].valEnd);
-      if (!ep) continue;
-      for (let k = 0; k < ep.length; k++) {
-        if (ep[k].fn !== 16 || ep[k].wt !== 2) continue;
-        const acp = parseFields(buf, ep[k].valStart, ep[k].valEnd);
-        if (!acp) continue;
-        for (let m = 0; m < acp.length; m++) {
-          if (acp[m].fn === 1 && acp[m].wt === 0) {
-            const [v] = readVarint(buf, acp[m].valStart, acp[m].valEnd);
-            if (v > 0) return true;
-          }
-        }
+function hasFieldPathPositiveVarint(buf, start, end, targetFn, nextFn1, nextFn2, nextFn3) {
+  let pos = start;
+  while (pos < end) {
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return false;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return false;
+    pos = _vp;
+
+    if (wt === 0) {
+      if (nextFn1 === 0 && fn === targetFn) {
+        const v = readVarint(buf, pos, end);
+        if (v < 0) return false;
+        if (v > 0) return true;
+        pos = _vp;
+      } else {
+        pos = skipVarint(buf, pos, end);
+        if (pos < 0) return false;
       }
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return false;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return false;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (nextFn1 !== 0 && fn === targetFn) {
+        if (hasFieldPathPositiveVarint(buf, valStart, pos, nextFn1, nextFn2, nextFn3, 0)) return true;
+      }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return false;
+    } else {
+      return false;
     }
   }
   return false;
@@ -639,63 +1065,127 @@ function isReelAdEntry(buf, start, end) {
  * Filters ReelWatchSequenceResponse (drops ad entries in field 2).
  */
 function filterReelWatchSequence(buf, stats) {
-  const fields = parseFields(buf, 0, buf.length);
-  if (!fields) return null;
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (f.fn === 2 && f.wt === 2) {
-      if (
-        isReelAdEntry(buf, f.valStart, f.valEnd) ||
-        bytesContainAscii(buf, f.valStart, f.valEnd, 'pagead') ||
-        bytesContainAscii(buf, f.valStart, f.valEnd, 'ad_slot') ||
-        bytesContainAscii(buf, f.valStart, f.valEnd, 'reel_ad') ||
-        isFilteredElement(buf, f.valStart, f.valEnd, 0)
-      ) {
-        modified = true;
-        stats.removed++;
-        continue;
+  let pos = 0;
+  const end = buf.length;
+  let parts = null;
+  let lastCopied = 0;
+  let removed = 0;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 2) {
+        if (
+          hasFieldPathPositiveVarint(buf, valStart, pos, 1, 139608561, 16, 1) ||
+          bytesContainAscii(buf, valStart, pos, 'pagead') ||
+          bytesContainAscii(buf, valStart, pos, 'ad_slot') ||
+          bytesContainAscii(buf, valStart, pos, 'reel_ad') ||
+          isFilteredElement(buf, valStart, pos, 0, false, true)
+        ) {
+          if (!parts) parts = [];
+          if (rawStart > lastCopied) parts.push(buf.subarray(lastCopied, rawStart));
+          lastCopied = pos;
+          removed++;
+        }
       }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  return modified ? concatParts(parts) : null;
+
+  if (!parts) return null;
+  stats.removed += removed;
+  if (end > lastCopied) parts.push(buf.subarray(lastCopied, end));
+  const node = { parts, len: 0 };
+  for (let i = 0; i < parts.length; i++) node.len += parts[i].length;
+  return materialize(node);
 }
 
 /**
  * Filters GetWatchResponse (field 2 = PlayerResponse, field 3 = NextResponse).
  */
 function filterGetWatch(buf, stats) {
-  const fields = parseFields(buf, 0, buf.length);
-  if (!fields) return null;
-  let modified = false;
-  const parts = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (f.fn === 2 && f.wt === 2) {
-      const pr = filterPlayerResponse(buf, f.valStart, f.valEnd, stats);
-      if (pr.modified) {
-        parts.push(encodeLengthDelimited(f.tag, pr.bytes));
-        modified = true;
-        continue;
+  let pos = 0;
+  const end = buf.length;
+  let node = null;
+  let lastCopied = 0;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const tag = readTag(buf, pos, end);
+    if (tag <= 0) return null;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (fn === 0 || fn > 536870911) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const len = readVarint(buf, pos, end);
+      if (len < 0 || len > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + len;
+      if (fn === 2) {
+        const pr = filterPlayerResponse(buf, valStart, pos, stats);
+        if (pr) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, tag, pr);
+          lastCopied = pos;
+        }
+      } else if (fn === 3) {
+        const nr = filterFeedMessage(buf, valStart, pos, 0, 0, stats, true);
+        if (nr && nr !== 'EMPTY') {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, tag, nr);
+          lastCopied = pos;
+        }
       }
-    } else if (f.fn === 3 && f.wt === 2) {
-      const nr = filterFeedMessage(buf, f.valStart, f.valEnd, 0, 0, stats, NEXT_UI_FIELDS);
-      if (nr && nr !== 'EMPTY') {
-        parts.push(encodeLengthDelimited(f.tag, nr));
-        modified = true;
-        continue;
-      }
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(f.rawStart, f.rawEnd));
   }
-  return modified ? concatParts(parts) : null;
+
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return materialize(node);
 }
 
 (function main() {
   try {
     const url = ($request && $request.url) || '';
+    const qIdx = url.indexOf('?');
+    const path = qIdx === -1 ? url : url.slice(0, qIdx);
+
     const rawBody = $response && $response.body;
     const body =
       rawBody instanceof Uint8Array
@@ -713,32 +1203,33 @@ function filterGetWatch(buf, stats) {
     const stats = { removed: 0, enhanced: false };
     let out = null;
 
-    if (/\/youtubei\/v1\/player(\?|$)/.test(url)) {
-      const res = filterPlayerResponse(body, 0, body.length, stats);
-      if (res.modified) out = res.bytes;
-    } else if (url.indexOf('/youtubei/v1/get_watch') !== -1) {
-      out = filterGetWatch(body, stats);
-    } else if (url.indexOf('/youtubei/v1/guide') !== -1) {
-      out = filterGuideResponse(body, stats);
-    } else if (url.indexOf('/youtubei/v1/reel/reel_item_watch') !== -1) {
-      out = filterReelItemWatch(body, stats);
-    } else if (url.indexOf('/youtubei/v1/reel/reel_watch_sequence') !== -1) {
-      out = filterReelWatchSequence(body, stats);
-    } else if (url.indexOf('/youtubei/v1/next') !== -1) {
-      const res = filterFeedMessage(body, 0, body.length, 0, 0, stats, NEXT_UI_FIELDS);
-      if (res && res !== 'EMPTY') out = res;
-    } else if (
-      url.indexOf('/youtubei/v1/browse') !== -1 ||
-      url.indexOf('/youtubei/v1/search') !== -1
-    ) {
-      const res = filterFeedMessage(body, 0, body.length, 0, 0, stats);
-      if (res && res !== 'EMPTY') out = res;
+    const v1Idx = path.indexOf('/youtubei/v1/');
+    if (v1Idx !== -1) {
+      const ep = path.slice(v1Idx + 13);
+      if (ep === 'player') {
+        const res = filterPlayerResponse(body, 0, body.length, stats);
+        if (res) out = materialize(res);
+      } else if (ep === 'browse' || ep === 'search') {
+        const res = filterFeedMessage(body, 0, body.length, 0, 0, stats, false);
+        if (res && res !== 'EMPTY') out = materialize(res);
+      } else if (ep === 'next') {
+        const res = filterFeedMessage(body, 0, body.length, 0, 0, stats, true);
+        if (res && res !== 'EMPTY') out = materialize(res);
+      } else if (ep === 'get_watch') {
+        out = filterGetWatch(body, stats);
+      } else if (ep === 'guide') {
+        out = filterGuideResponse(body, stats);
+      } else if (ep === 'reel/reel_item_watch') {
+        out = filterReelItemWatch(body, stats);
+      } else if (ep === 'reel/reel_watch_sequence') {
+        out = filterReelWatchSequence(body, stats);
+      }
     }
 
     if (out && (stats.removed > 0 || stats.enhanced)) {
       if (CFG.debug) {
         console.log(
-          `[YouTube Enhance] ${url.split('?')[0].replace('https://youtubei.googleapis.com', '')}: removed=${stats.removed}, bgPlay=${stats.enhanced}, bytes=${body.length}->${out.length}`
+          `[YouTube Enhance] ${path.replace('https://youtubei.googleapis.com', '')}: removed=${stats.removed}, bgPlay=${stats.enhanced}, bytes=${body.length}->${out.length}`
         );
       }
       $done({ body: out });

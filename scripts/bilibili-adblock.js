@@ -26,8 +26,6 @@ function parseArguments() {
     hideTabs: false,
     debug: false,
   };
-  // Only explicit true/false values override a default; anything else (e.g. an
-  // unsubstituted `${args.x}` placeholder) keeps the built-in default.
   const toBool = (v, def) => {
     if (typeof v === 'boolean') return v;
     const s = String(v).trim().toLowerCase();
@@ -37,23 +35,24 @@ function parseArguments() {
   };
   const applyObj = (obj) => {
     if (!obj || typeof obj !== 'object') return;
-    Object.keys(obj).forEach((k) => {
+    for (const k in obj) {
       if (k in cfg && obj[k] !== '' && obj[k] !== undefined && obj[k] !== null) {
         cfg[k] = toBool(obj[k], cfg[k]);
       }
-    });
+    }
   };
   if (typeof $argument !== 'undefined' && $argument) {
     if (typeof $argument === 'object') {
       applyObj($argument);
     } else if (typeof $argument === 'string') {
-      $argument.split('&').forEach((kv) => {
-        const idx = kv.indexOf('=');
-        if (idx === -1) return;
-        const k = kv.slice(0, idx).trim();
-        const v = kv.slice(idx + 1);
-        if (k in cfg) cfg[k] = toBool(v, cfg[k]);
-      });
+      const pairs = $argument.split('&');
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        const idx = pair.indexOf('=');
+        if (idx === -1) continue;
+        const k = pair.slice(0, idx).trim();
+        if (k in cfg) cfg[k] = toBool(pair.slice(idx + 1), cfg[k]);
+      }
     }
   }
   if (typeof $env === 'object' && $env) applyObj($env);
@@ -63,7 +62,14 @@ function parseArguments() {
 }
 
 const CFG = parseArguments();
-const URL_PATH = ($request.url || '').split('?')[0];
+const RAW_URL = ($request && $request.url) || '';
+const Q_IDX = RAW_URL.indexOf('?');
+const URL_PATH = Q_IDX === -1 ? RAW_URL : RAW_URL.slice(0, Q_IDX);
+
+let _enc = null;
+let _dec = null;
+function getEnc() { return _enc || (_enc = new TextEncoder()); }
+function getDec() { return _dec || (_dec = new TextDecoder()); }
 
 function log(msg) {
   if (CFG.debug) console.log('[bili-adblock] ' + msg);
@@ -73,84 +79,154 @@ function log(msg) {
 // JSON endpoints
 // ---------------------------------------------------------------------------
 
+const AD_GOTO_RE = /(^|_)ad(_|$)/;
+const TAB_DROP_RE = /^bilibili:\/\/(following\/home_activity_tab|game_center|mall)/;
+
 function isAdItem(item) {
   if (!item || typeof item !== 'object') return false;
-  const gotoType = String(item.card_goto || item.goto || '');
-  const cardType = String(item.card_type || '');
-  if (/(^|_)ad(_|$)/.test(gotoType)) return true; // ad_av, ad_web_s, vertical_ad_av ...
-  if (/^cm_/.test(cardType)) return true;
-  if (gotoType === 'banner' || /^banner/.test(cardType)) return true;
-  if (item.ad_info) return true; // promoted videos disguised as normal av cards
+  if (item.ad_info) return true;
+  const gotoType = item.card_goto || item.goto || '';
+  if (gotoType === 'banner' || (gotoType && AD_GOTO_RE.test(String(gotoType)))) return true;
+  const cardType = item.card_type || '';
+  if (cardType) {
+    const s = String(cardType);
+    if (s.startsWith('cm_') || s.startsWith('banner')) return true;
+  }
   return false;
 }
 
-function filterItems(list, tag) {
-  if (!Array.isArray(list)) return list;
-  const out = list.filter((x) => !isAdItem(x));
-  if (out.length !== list.length) log(`${tag}: removed ${list.length - out.length} of ${list.length}`);
-  return out;
+function getJsonRoute(path) {
+  if (path.endsWith('/x/v2/splash/list') || path.endsWith('/x/v2/splash/show')) {
+    return CFG.splash ? 'splash' : null;
+  }
+  if (path.endsWith('/x/v2/feed/index') || path.endsWith('/x/v2/feed/index/story')) {
+    return CFG.feed ? 'feed' : null;
+  }
+  if (path.endsWith('/x/resource/show/tab/v2')) {
+    return CFG.hideTabs ? 'tab' : null;
+  }
+  return null;
 }
 
-const TAB_DROP = /^bilibili:\/\/(following\/home_activity_tab|game_center|mall)/;
-
-function handleJson(obj) {
+function handleJson(route, obj) {
   const d = obj && obj.data;
-  if (!d) return false;
+  if (!d || typeof d !== 'object') return false;
 
-  if (/\/x\/v2\/splash\/(list|show)$/.test(URL_PATH)) {
-    if (!CFG.splash) return false;
-    if (Array.isArray(d.list)) d.list = [];
-    if (Array.isArray(d.show)) d.show = [];
-    if ('max_time' in d) d.max_time = 0;
-    log('splash emptied');
+  if (route === 'splash') {
+    let changed = false;
+    if (Array.isArray(d.list) && d.list.length > 0) {
+      d.list = [];
+      changed = true;
+    }
+    if (Array.isArray(d.show) && d.show.length > 0) {
+      d.show = [];
+      changed = true;
+    }
+    if ('max_time' in d && d.max_time !== 0) {
+      d.max_time = 0;
+      changed = true;
+    }
+    if (changed) log('splash emptied');
+    return changed;
+  }
+
+  if (route === 'feed') {
+    if (!Array.isArray(d.items) || d.items.length === 0) return false;
+    const items = d.items;
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      if (!isAdItem(items[i])) out.push(items[i]);
+    }
+    if (out.length === items.length) return false;
+    d.items = out;
+    log(`feed: removed ${items.length - out.length} of ${items.length}`);
     return true;
   }
 
-  if (/\/x\/v2\/feed\/index(\/story)?$/.test(URL_PATH)) {
-    if (!CFG.feed || !Array.isArray(d.items)) return false;
-    d.items = filterItems(d.items, 'feed');
-    return true;
-  }
-
-  if (/\/x\/resource\/show\/tab\/v2$/.test(URL_PATH)) {
-    if (!CFG.hideTabs) return false;
-    ['tab', 'top', 'bottom'].forEach((k) => {
-      if (!Array.isArray(d[k])) return;
-      const before = d[k].length;
-      d[k] = d[k].filter((t) => !TAB_DROP.test(String(t.uri || '')));
-      if (d[k].length !== before) log(`tab.${k}: removed ${before - d[k].length}`);
-    });
-    return true;
+  if (route === 'tab') {
+    let changed = false;
+    const keys = ['tab', 'top', 'bottom'];
+    for (let k = 0; k < keys.length; k++) {
+      const key = keys[k];
+      const arr = d[key];
+      if (!Array.isArray(arr) || arr.length === 0) continue;
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const t = arr[i];
+        if (!t || !TAB_DROP_RE.test(String(t.uri || ''))) out.push(t);
+      }
+      if (out.length !== arr.length) {
+        d[key] = out;
+        changed = true;
+        log(`tab.${key}: removed ${arr.length - out.length}`);
+      }
+    }
+    return changed;
   }
 
   return false;
 }
 
 // ---------------------------------------------------------------------------
-// Protobuf helpers (no schema; edits by field number/path)
+// Zero-allocation Protobuf primitives
 // ---------------------------------------------------------------------------
 
-function readVarint(b, i) {
-  let r = 0;
-  let s = 1;
-  let c;
-  do {
-    if (i >= b.length) throw new Error('varint overflow');
+let _vp = 0;
+
+function readVarint(b, i, end) {
+  if (i >= end) return -1;
+  let c = b[i++];
+  if (c < 0x80) { _vp = i; return c; }
+  let r = c & 0x7f;
+  if (i >= end) return -1;
+  c = b[i++];
+  r |= (c & 0x7f) << 7;
+  if (c < 0x80) { _vp = i; return r; }
+  if (i >= end) return -1;
+  c = b[i++];
+  r |= (c & 0x7f) << 14;
+  if (c < 0x80) { _vp = i; return r; }
+  if (i >= end) return -1;
+  c = b[i++];
+  r |= (c & 0x7f) << 21;
+  if (c < 0x80) { _vp = i; return r; }
+  let mult = 268435456;
+  for (let k = 4; k < 10; k++) {
+    if (i >= end) return -1;
     c = b[i++];
-    r += (c & 0x7f) * s;
-    s *= 128;
-  } while (c >= 0x80);
-  return [r, i];
+    if (k === 9 && c > 1) return -1;
+    r += (c & 0x7f) * mult;
+    if (c < 0x80) { _vp = i; return r; }
+    mult *= 128;
+  }
+  return -1;
 }
 
-function writeVarint(n) {
-  const out = [];
+function skipVarint(b, i, end) {
+  const limit = i + 10 < end ? i + 10 : end;
+  let p = i;
+  while (p < limit) {
+    const c = b[p++];
+    if (c < 0x80) return p === i + 10 && c > 1 ? -1 : p;
+  }
+  return -1;
+}
+
+function varintSize(n) {
+  if (n < 0x80) return 1;
+  if (n < 0x4000) return 2;
+  if (n < 0x200000) return 3;
+  if (n < 0x10000000) return 4;
+  return 5;
+}
+
+function writeVarintTo(out, off, n) {
   while (n > 0x7f) {
-    out.push((n & 0x7f) | 0x80);
+    out[off++] = (n & 0x7f) | 0x80;
     n = Math.floor(n / 128);
   }
-  out.push(n);
-  return out;
+  out[off++] = n;
+  return off;
 }
 
 function writeVarintBig(n) {
@@ -167,68 +243,49 @@ function writeVarintBig(n) {
 
 function cat(arrs) {
   let len = 0;
-  for (const a of arrs) len += a.length;
+  for (let i = 0; i < arrs.length; i++) len += arrs[i].length;
   const r = new Uint8Array(len);
   let o = 0;
-  for (const a of arrs) {
-    r.set(a, o);
-    o += a.length;
+  for (let i = 0; i < arrs.length; i++) {
+    r.set(arrs[i], o);
+    o += arrs[i].length;
   }
   return r;
 }
 
-// Returns [{ f, wt, start, end, val, num }] or throws when the bytes are not a message.
-function parse(b) {
-  const out = [];
-  let i = 0;
-  while (i < b.length) {
-    const start = i;
-    let key;
-    [key, i] = readVarint(b, i);
-    const f = Math.floor(key / 8);
-    const wt = key & 7;
-    if (f === 0) throw new Error('field 0');
-    let val = null;
-    let num = 0;
-    if (wt === 0) {
-      [num, i] = readVarint(b, i);
-    } else if (wt === 1) {
-      i += 8;
-    } else if (wt === 5) {
-      i += 4;
-    } else if (wt === 2) {
-      let n;
-      [n, i] = readVarint(b, i);
-      if (i + n > b.length) throw new Error('length overflow');
-      val = b.subarray(i, i + n);
-      i += n;
-    } else {
-      throw new Error('wire type ' + wt);
-    }
-    if (i > b.length) throw new Error('truncated');
-    out.push({ f, wt, start, end: i, val, num });
+function varintField(f, n) {
+  const tag = f * 8;
+  if (n >= 0 && n < 0x10000000) {
+    const out = new Uint8Array(varintSize(tag) + varintSize(n));
+    const off = writeVarintTo(out, 0, tag);
+    writeVarintTo(out, off, n);
+    return out;
   }
+  const vb = writeVarintBig(n);
+  const tLen = varintSize(tag);
+  const out = new Uint8Array(tLen + vb.length);
+  writeVarintTo(out, 0, tag);
+  for (let i = 0; i < vb.length; i++) out[tLen + i] = vb[i];
   return out;
 }
 
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function varintField(f, n) {
-  return Uint8Array.from([...writeVarint(f * 8), ...writeVarintBig(n)]);
-}
-
 function lenField(f, bytes) {
-  return cat([Uint8Array.from([...writeVarint(f * 8 + 2), ...writeVarint(bytes.length)]), bytes]);
+  const tag = f * 8 + 2;
+  const tLen = varintSize(tag);
+  const lLen = varintSize(bytes.length);
+  const out = new Uint8Array(tLen + lLen + bytes.length);
+  let off = writeVarintTo(out, 0, tag);
+  off = writeVarintTo(out, off, bytes.length);
+  out.set(bytes, off);
+  return out;
 }
 
 function strField(f, s) {
-  return lenField(f, enc.encode(s));
+  return lenField(f, getEnc().encode(s));
 }
 
 // ---------------------------------------------------------------------------
 // Gzip helpers: Stash $utils (sync) or Egern ctx.compress via $compress (async).
-// Without either (or when the native call fails) gzip frames pass through untouched.
 // ---------------------------------------------------------------------------
 
 function stashUtil(name) {
@@ -260,12 +317,14 @@ async function ungzipBytes(buf) {
 async function unpackGrpc(raw) {
   if (!raw || raw.length < 5) return null;
   const flag = raw[0];
+  if (flag !== 0 && flag !== 1) return null;
   const n = ((raw[1] << 24) | (raw[2] << 16) | (raw[3] << 8) | raw[4]) >>> 0;
   if (5 + n > raw.length) return null;
-  let msg = raw.slice(5, 5 + n);
+  const tail = 5 + n < raw.length ? raw.subarray(5 + n) : null;
+  let msg;
   if (flag === 1) {
     try {
-      msg = await ungzipBytes(msg);
+      msg = await ungzipBytes(raw.slice(5, 5 + n));
     } catch (e) {
       msg = null;
     }
@@ -273,28 +332,43 @@ async function unpackGrpc(raw) {
       log('gRPC gunzip unavailable or failed, pass through');
       return null;
     }
+  } else {
+    msg = raw.subarray(5, 5 + n);
   }
-  return { flag, msg };
+  return { flag, msg, tail };
 }
 
-// Returns null when re-compression is unavailable; callers then leave the response untouched.
-async function packGrpc(flag, msg) {
+async function packGrpc(flag, msg, tail) {
   const payload = flag === 1 ? await gzipBytes(msg) : msg;
   if (!payload) {
     log('gRPC gzip unavailable or failed, pass through');
     return null;
   }
-  const hdr = new Uint8Array(5);
-  hdr[0] = flag;
-  new DataView(hdr.buffer).setUint32(1, payload.length);
-  return cat([hdr, payload]);
+  const pLen = payload.length;
+  const tailLen = tail ? tail.length : 0;
+  const out = new Uint8Array(5 + pLen + tailLen);
+  out[0] = flag;
+  out[1] = (pLen >>> 24) & 0xff;
+  out[2] = (pLen >>> 16) & 0xff;
+  out[3] = (pLen >>> 8) & 0xff;
+  out[4] = pLen & 0xff;
+  out.set(payload, 5);
+  if (tailLen) out.set(tail, 5 + pLen);
+  return out;
+}
+
+function cleanResponseHeaders(extra) {
+  const src = ($response && $response.headers) || {};
+  const headers = {};
+  for (const k in src) {
+    if (k.toLowerCase() !== 'content-length') headers[k] = src[k];
+  }
+  return Object.assign(headers, extra);
 }
 
 function finishGrpc(out) {
   if (!out) return $done({});
-  // Stash drops HTTP/2 trailers once the body is replaced; without grpc-status
-  // the client treats the call as failed and retries. Carry it in the headers.
-  const headers = Object.assign({}, $response.headers, {
+  const headers = cleanResponseHeaders({
     'grpc-status': '0',
     'grpc-message': '',
     'bili-status-code': '0',
@@ -302,104 +376,289 @@ function finishGrpc(out) {
   $done({ headers, body: out });
 }
 
-/**
- * Walks `path` (field numbers) through every matching length-delimited field and
- * drops the entries at the last level for which `drop(bytes)` is true.
- * Returns the rebuilt message, or null when nothing changed.
- */
-function dropAt(buf, path, drop, stat) {
-  let fields;
-  try {
-    fields = parse(buf);
-  } catch (e) {
-    return null;
+// ---------------------------------------------------------------------------
+// Zero-copy rope/chunk tree helpers (single allocation at top level)
+// ---------------------------------------------------------------------------
+
+function makeLenHeader(f, payloadLen) {
+  const tag = f * 8 + 2;
+  const hdr = new Uint8Array(varintSize(tag) + varintSize(payloadLen));
+  const off = writeVarintTo(hdr, 0, tag);
+  writeVarintTo(hdr, off, payloadLen);
+  return hdr;
+}
+
+function pushSlice(node, buf, s, e) {
+  if (e > s) {
+    node.parts.push(buf.subarray(s, e));
+    node.len += e - s;
   }
-  const parts = [];
-  let changed = false;
-  for (const fld of fields) {
-    if (fld.f === path[0] && fld.wt === 2) {
-      if (path.length === 1) {
-        if (drop(fld.val)) {
-          stat.n++;
-          changed = true;
-          continue;
+}
+
+function pushWrapped(node, f, child) {
+  const hdr = makeLenHeader(f, child.len);
+  node.parts.push(hdr);
+  node.parts.push(child);
+  node.len += hdr.length + child.len;
+}
+
+function writeChunkTree(out, off, parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p instanceof Uint8Array) {
+      out.set(p, off);
+      off += p.length;
+    } else {
+      off = writeChunkTree(out, off, p.parts);
+    }
+  }
+  return off;
+}
+
+function materialize(node) {
+  const out = new Uint8Array(node.len);
+  writeChunkTree(out, 0, node.parts);
+  return out;
+}
+
+async function packGrpcNode(flag, node, tail) {
+  if (flag === 1) {
+    return await packGrpc(1, materialize(node), tail);
+  }
+  const pLen = node.len;
+  const tailLen = tail ? tail.length : 0;
+  const out = new Uint8Array(5 + pLen + tailLen);
+  out[0] = 0;
+  out[1] = (pLen >>> 24) & 0xff;
+  out[2] = (pLen >>> 16) & 0xff;
+  out[3] = (pLen >>> 8) & 0xff;
+  out[4] = pLen & 0xff;
+  writeChunkTree(out, 5, node.parts);
+  if (tailLen) out.set(tail, 5 + pLen);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation streaming field dropper (returns chunk tree { parts, len } or null)
+// ---------------------------------------------------------------------------
+
+function dropAt(buf, start, end, path, depth, drop, stat) {
+  const target = path[depth];
+  const isLeaf = depth === path.length - 1;
+  let pos = start;
+  let node = null;
+  let lastCopied = start;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return null;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + n;
+      if (f === target) {
+        if (isLeaf) {
+          if (drop(buf, valStart, pos)) {
+            if (!node) node = { parts: [], len: 0 };
+            pushSlice(node, buf, lastCopied, rawStart);
+            lastCopied = pos;
+            stat.n++;
+          }
+        } else {
+          const nv = dropAt(buf, valStart, pos, path, depth + 1, drop, stat);
+          if (nv) {
+            if (!node) node = { parts: [], len: 0 };
+            pushSlice(node, buf, lastCopied, rawStart);
+            pushWrapped(node, f, nv);
+            lastCopied = pos;
+          }
         }
-      } else {
-        const nv = dropAt(fld.val, path.slice(1), drop, stat);
+      }
+    } else {
+      return null;
+    }
+  }
+
+  if (!node) return null;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
+}
+
+// Pre-encoded string for "type.googleapis.com/bilibili.ad.v1." (35 bytes)
+// Anchored on rare 'v' (0x76) at offset 32 to avoid false hits on common ASCII letters.
+const AD_TYPE_STR = 'type.googleapis.com/bilibili.ad.v1.';
+
+function hasAdAny(buf, start, end) {
+  const nLen = AD_TYPE_STR.length;
+  const span = end - start;
+  if (span < nLen) return false;
+  const view = buf.subarray(start, end);
+  const maxAnchor = span - 3; // 32 + 3 = 35
+  let idx = view.indexOf(0x76, 32); // 'v' at offset 32
+  while (idx !== -1 && idx <= maxAnchor) {
+    if (view[idx + 1] === 0x31 && view[idx + 2] === 0x2e && view[idx - 1] === 0x2e) {
+      const base = idx - 32;
+      let ok = true;
+      for (let j = 0; j < 31; j++) {
+        if (view[base + j] !== AD_TYPE_STR.charCodeAt(j)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    idx = view.indexOf(0x76, idx + 1);
+  }
+  return false;
+}
+
+function searchItemIsAd(buf, start, end) {
+  let pos = start;
+  while (pos < end) {
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return false;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return false;
+    pos = _vp;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return false;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return false;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return false;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return false;
+      const valStart = _vp;
+      pos = valStart + n;
+      if (f === 3 && n < 32) {
+        return AD_GOTO_RE.test(getDec().decode(buf.subarray(valStart, pos)));
+      }
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+const VIEW_RELATES_PATH = [1, 2, 2, 22, 1];
+const PATH_1 = [1];
+const PATH_1_1 = [1, 1];
+const PATH_4 = [4];
+
+// Single-pass View handler: strips field 7 (under-player cm) AND [5, 1, 2, 2, 22, 1] (relates ad)
+function filterViewMessage(buf) {
+  const end = buf.length;
+  let pos = 0;
+  let node = null;
+  let lastCopied = 0;
+  let cmCount = 0;
+  const relStat = { n: 0 };
+
+  while (pos < end) {
+    const rawStart = pos;
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return null;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return null;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return null;
+      const valStart = _vp;
+      pos = valStart + n;
+      if (f === 7) {
+        if (!node) node = { parts: [], len: 0 };
+        pushSlice(node, buf, lastCopied, rawStart);
+        lastCopied = pos;
+        cmCount++;
+      } else if (f === 5) {
+        const nv = dropAt(buf, valStart, pos, VIEW_RELATES_PATH, 0, hasAdAny, relStat);
         if (nv) {
-          parts.push(lenField(fld.f, nv));
-          changed = true;
-          continue;
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, 5, nv);
+          lastCopied = pos;
         }
       }
+    } else {
+      return null;
     }
-    parts.push(buf.subarray(fld.start, fld.end));
   }
-  return changed ? cat(parts) : null;
-}
 
-const AD_TYPE = enc.encode('type.googleapis.com/bilibili.ad.v1.');
-
-function contains(hay, needle) {
-  const first = needle[0];
-  outer: for (let i = 0; i + needle.length <= hay.length; i++) {
-    if (hay[i] !== first) continue;
-    for (let j = 1; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
-    return true;
+  if (!node) return null;
+  if (CFG.debug) {
+    if (cmCount) log(`View: under-player cm x${cmCount}`);
+    if (relStat.n) log(`View: relates ad x${relStat.n}`);
   }
-  return false;
+  pushSlice(node, buf, lastCopied, end);
+  return node;
 }
-
-const hasAdAny = (b) => contains(b, AD_TYPE);
-const always = () => true;
-
-function searchItemIsAd(b) {
-  try {
-    for (const fld of parse(b)) {
-      // field 3 = goto ("av", "live", "video_ad", ...)
-      if (fld.f === 3 && fld.wt === 2 && fld.val.length < 32) {
-        return /(^|_)ad(_|$)/.test(dec.decode(fld.val));
-      }
-    }
-  } catch (e) {}
-  return false;
-}
-
-// [enabled, path regex, [[fieldPath, predicate, label], ...]]
-const GRPC_RULES = [
-  [() => CFG.view, /\/bilibili\.app\.viewunite\.v1\.View\/View$/, [
-    [[7], always, 'under-player cm'],
-    [[5, 1, 2, 2, 22, 1], hasAdAny, 'relates ad'],
-  ]],
-  [() => CFG.view, /\/bilibili\.app\.viewunite\.v1\.View\/RelatesFeed$/, [
-    [[1], hasAdAny, 'relates ad'],
-  ]],
-  [() => CFG.feed, /\/bilibili\.app\.dynamic\.v2\.Dynamic\/DynAll$/, [
-    [[1, 1], hasAdAny, 'dynamic ad'],
-  ]],
-  [() => CFG.feed, /\/bilibili\.polymer\.app\.search\.v1\.Search\/SearchAll$/, [
-    [[4], searchItemIsAd, 'search ad'],
-  ]],
-];
 
 async function handleStaticGrpc(raw) {
-  const rule = GRPC_RULES.find(([on, re]) => re.test(URL_PATH) && on());
-  if (!rule) return null;
+  let kind = null;
+  if (CFG.view && URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/View')) {
+    kind = 'View';
+  } else if (CFG.view && URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/RelatesFeed')) {
+    kind = 'RelatesFeed';
+  } else if (CFG.feed && URL_PATH.endsWith('/bilibili.app.dynamic.v2.Dynamic/DynAll')) {
+    kind = 'DynAll';
+  } else if (CFG.feed && URL_PATH.endsWith('/bilibili.polymer.app.search.v1.Search/SearchAll')) {
+    kind = 'SearchAll';
+  }
+  if (!kind) return null;
+
   const g = await unpackGrpc(raw);
   if (!g) return null;
 
-  let msg = g.msg;
-  let changed = false;
-  for (const [path, pred, label] of rule[2]) {
+  let out = null;
+  if (kind === 'View') {
+    out = filterViewMessage(g.msg);
+  } else if (kind === 'RelatesFeed') {
     const stat = { n: 0 };
-    const out = dropAt(msg, path, pred, stat);
-    if (out) {
-      msg = out;
-      changed = true;
-      log(`${URL_PATH.split('/').pop()}: ${label} x${stat.n}`);
-    }
+    out = dropAt(g.msg, 0, g.msg.length, PATH_1, 0, hasAdAny, stat);
+    if (out) log(`RelatesFeed: relates ad x${stat.n}`);
+  } else if (kind === 'DynAll') {
+    const stat = { n: 0 };
+    out = dropAt(g.msg, 0, g.msg.length, PATH_1_1, 0, hasAdAny, stat);
+    if (out) log(`DynAll: dynamic ad x${stat.n}`);
+  } else if (kind === 'SearchAll') {
+    const stat = { n: 0 };
+    out = dropAt(g.msg, 0, g.msg.length, PATH_4, 0, searchItemIsAd, stat);
+    if (out) log(`SearchAll: search ad x${stat.n}`);
   }
-  return changed ? await packGrpc(g.flag, msg) : null;
+  return out ? await packGrpcNode(g.flag, out, g.tail) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,10 +686,6 @@ function writeJsonStore(key, obj) {
   } catch (e) {}
 }
 
-// Request-stage metadata is kept as a short-lived queue per endpoint so that concurrent
-// requests (preload, story auto-play, multiple danmaku segments) do not overwrite each other.
-// Entries are paired with their response by the per-request `x-bili-trace-id` header; without
-// it, an entry is only used when it is the single pending one (ambiguous cases are skipped).
 const REQ_META_MAX_AGE_MS = 15000;
 const REQ_META_MAX = 16;
 
@@ -452,11 +707,6 @@ function saveReqMeta(endpoint, meta) {
   writeJsonStore(SB_REQ_META_KEY, store);
 }
 
-/**
- * Take the request metadata matching the current response.
- * Returns the entry, `null` when nothing is pending, or `false` when pending entries exist
- * but none can be matched unambiguously (callers must then skip injection).
- */
 function takeReqMeta(endpoint) {
   const store = readJsonStore(SB_REQ_META_KEY);
   const list = freshReqMetaList(store, endpoint, Date.now());
@@ -490,9 +740,8 @@ function loadLastVideo(maxAgeMs) {
   if (entry && entry.aid && Date.now() - (entry.ts || 0) < maxAgeMs) return entry;
   return null;
 }
+
 const SB_CACHE_TTL_MS = 10 * 60 * 1000;
-// Failed lookups are cached briefly so repeated ViewProgress calls do not
-// each block on the same unreachable or slow SponsorBlock server again.
 const SB_FAIL_TTL_MS = 2 * 60 * 1000;
 const SB_TIMEOUT_SEC = 3;
 const SB_CACHE_MAX = 20;
@@ -520,13 +769,7 @@ function av2bv(aid) {
 }
 
 function readSbCache() {
-  try {
-    if (typeof $persistentStore === 'undefined') return {};
-    const raw = $persistentStore.read(SB_CACHE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch (e) {
-    return {};
-  }
+  return readJsonStore(SB_CACHE_KEY);
 }
 
 function writeSbCache(cache) {
@@ -541,8 +784,6 @@ function writeSbCache(cache) {
   } catch (e) {}
 }
 
-// Remembers the video duration (needed for progress-bar chapters) without a lookup;
-// an entry without `segs` only carries the duration and is not a cache hit.
 function updateCachedDuration(aid, cid, duration) {
   if (!aid || !cid || !duration) return;
   const key = `${aid}:${cid}`;
@@ -556,7 +797,8 @@ function updateCachedDuration(aid, cid, duration) {
 function normalizeSegments(list) {
   if (!Array.isArray(list)) return [];
   const raw = [];
-  for (const item of list) {
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
     if (!item || !Array.isArray(item.segment) || item.segment.length < 2) continue;
     if (item.actionType && item.actionType !== 'skip') continue;
     const start = Number(item.segment[0]);
@@ -570,7 +812,8 @@ function normalizeSegments(list) {
   }
   raw.sort((a, b) => a.start - b.start);
   const merged = [];
-  for (const seg of raw) {
+  for (let i = 0; i < raw.length; i++) {
+    const seg = raw[i];
     const prev = merged[merged.length - 1];
     if (prev && seg.start <= prev.end + 1) {
       if (seg.end > prev.end) prev.end = seg.end;
@@ -617,7 +860,6 @@ function fetchSponsorSegments(aid, cid, durationHint, cb, timeoutSec) {
     (err, resp, data) => {
       if (err || !resp || (resp.status !== 200 && resp.status !== 404)) {
         log(`sb lookup failed (${bvid}): ${err || (resp && resp.status)}`);
-        // Negative-cache the failure unless a concurrent lookup already succeeded.
         const latest = readSbCache();
         const prev = latest[key];
         if (!prev || !Array.isArray(prev.segs) || prev.fail || Date.now() - prev.ts >= SB_CACHE_TTL_MS) {
@@ -652,60 +894,149 @@ function lookupSponsorSegments(aid, cid, durationHint, timeoutSec) {
 }
 
 // ---------------------------------------------------------------------------
-// PlayViewUnite: strip AD_FRAGMENT + remember duration for ViewProgress chapters
+// PlayViewUnite: single-pass AD_FRAGMENT strip + PlayArc duration extraction
 // ---------------------------------------------------------------------------
 
-function isAdFragmentVideo(b) {
-  try {
-    for (const fld of parse(b)) {
-      // FragmentVideoInfo.fragment_info (1) -> FragmentInfo.fragment_type (3) === 1 (AD_FRAGMENT)
-      if (fld.f === 1 && fld.wt === 2) {
-        for (const sub of parse(fld.val)) {
-          if (sub.f === 3 && sub.wt === 0 && sub.num === 1) return true;
+function isAdFragmentVideo(buf, start, end) {
+  let pos = start;
+  while (pos < end) {
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return false;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return false;
+    pos = _vp;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return false;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return false;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return false;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return false;
+      const valStart = _vp;
+      pos = valStart + n;
+      if (f === 1) {
+        let p2 = valStart;
+        while (p2 < pos) {
+          const k2 = readVarint(buf, p2, pos);
+          if (k2 <= 0) break;
+          const f2 = Math.floor(k2 / 8);
+          const wt2 = k2 & 7;
+          p2 = _vp;
+          if (wt2 === 0) {
+            const num = readVarint(buf, p2, pos);
+            if (num < 0) break;
+            p2 = _vp;
+            if (f2 === 3 && num === 1) return true;
+          } else if (wt2 === 1) {
+            p2 += 8;
+          } else if (wt2 === 5) {
+            p2 += 4;
+          } else if (wt2 === 2) {
+            const n2 = readVarint(buf, p2, pos);
+            if (n2 < 0 || n2 > pos - _vp) break;
+            p2 = _vp + n2;
+          } else {
+            break;
+          }
         }
       }
+    } else {
+      return false;
     }
-  } catch (e) {}
+  }
   return false;
 }
 
 async function handlePlayViewUnite(raw) {
   const g = await unpackGrpc(raw);
   if (!g) return null;
-  let msg = g.msg;
-  let changed = false;
-
-  // Strip official AD_FRAGMENT entries in field 10 (FragmentVideo)
+  const buf = g.msg;
+  const end = buf.length;
+  let pos = 0;
+  let node = null;
+  let lastCopied = 0;
   const adStat = { n: 0 };
-  const stripped = dropAt(msg, [10, 1], isAdFragmentVideo, adStat);
-  if (stripped) {
-    msg = stripped;
-    changed = true;
-    log(`PlayViewUnite: AD_FRAGMENT x${adStat.n}`);
-  }
-
-  // Extract aid, cid, duration from PlayArc (field 6) for ViewProgress
   let aid = 0;
   let cid = 0;
   let duration = 0;
-  try {
-    for (const fld of parse(msg)) {
-      if (fld.f === 6 && fld.wt === 2) {
-        for (const af of parse(fld.val)) {
-          if (af.f === 2 && af.wt === 0) aid = af.num;
-          else if (af.f === 3 && af.wt === 0) cid = af.num;
-          else if (af.f === 8 && af.wt === 0) duration = af.num;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) break;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) break;
+    pos = _vp;
+
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) break;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) break;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) break;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) break;
+      const valStart = _vp;
+      pos = valStart + n;
+      if (f === 10) {
+        const stripped = dropAt(buf, valStart, pos, PATH_1, 0, isAdFragmentVideo, adStat);
+        if (stripped) {
+          if (!node) node = { parts: [], len: 0 };
+          pushSlice(node, buf, lastCopied, rawStart);
+          pushWrapped(node, 10, stripped);
+          lastCopied = pos;
+        }
+      } else if (f === 6) {
+        let p2 = valStart;
+        while (p2 < pos) {
+          const k2 = readVarint(buf, p2, pos);
+          if (k2 <= 0) break;
+          const f2 = Math.floor(k2 / 8);
+          const wt2 = k2 & 7;
+          p2 = _vp;
+          if (wt2 === 0) {
+            const num = readVarint(buf, p2, pos);
+            if (num < 0) break;
+            p2 = _vp;
+            if (f2 === 2) aid = num;
+            else if (f2 === 3) cid = num;
+            else if (f2 === 8) duration = num;
+          } else if (wt2 === 1) {
+            p2 += 8;
+          } else if (wt2 === 5) {
+            p2 += 4;
+          } else if (wt2 === 2) {
+            const n2 = readVarint(buf, p2, pos);
+            if (n2 < 0 || n2 > pos - _vp) break;
+            p2 = _vp + n2;
+          } else {
+            break;
+          }
         }
       }
+    } else {
+      break;
     }
-  } catch (e) {}
+  }
 
   if (aid) saveLastVideo(aid, cid, duration);
   updateCachedDuration(aid, cid, duration);
 
-  // No SponsorBlock lookup here: this response gates playback start, and ViewProgress
-  // (requested in parallel) looks the segments up itself.
-  return changed ? await packGrpc(g.flag, msg) : null;
+  if (!node) return null;
+  log(`PlayViewUnite: AD_FRAGMENT x${adStat.n}`);
+  pushSlice(node, buf, lastCopied, end);
+  return await packGrpcNode(g.flag, node, g.tail);
 }
 
 // ---------------------------------------------------------------------------
@@ -723,11 +1054,12 @@ const CHRONOS_MAP = {
   '325e7073ffc6fb5263682fecdcd1058f': '932002070dc1b51241198a074d2279fc',
   '3a14beddd23328eaddfe9f0eb048d713': '8c3feda2e92bf60e8a7aeade1a231586',
 };
+const CHRONOS_TARGETS = new Set(Object.values(CHRONOS_MAP));
 
 function getReqHeader(name) {
   const h = ($request && $request.headers) || {};
   const lower = name.toLowerCase();
-  for (const k of Object.keys(h)) {
+  for (const k in h) {
     if (k.toLowerCase() === lower) return String(h[k] || '');
   }
   return '';
@@ -739,25 +1071,46 @@ function getBiliVersion() {
   return m ? Number(m[1]) : 0;
 }
 
-// Bilibili iOS >= 9.17.0 (91700000) enforces Chronos signature verification,
-// so unsigned Chronos bundles are rejected. Only enable Chronos auto-skip on < 9.17.0.
 function isChronosAirborneSupported() {
   const ver = getBiliVersion();
   return ver > 0 && ver < 91700000;
 }
 
-function patchChronosField(chronosBytes) {
+function patchChronosField(buf, start, end) {
   if (!isChronosAirborneSupported()) return null;
-  const inner = parse(chronosBytes);
+  let pos = start;
   let md5 = '';
-  for (const fld of inner) {
-    if (fld.f === 1 && fld.wt === 2) {
-      md5 = dec.decode(fld.val).toLowerCase();
-      break;
+  const kept = [];
+  while (pos < end) {
+    const rawStart = pos;
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return null;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return null;
+    pos = _vp;
+    let valStart = pos;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return null;
+      valStart = _vp;
+      pos = valStart + n;
+      if (f === 1 && !md5) md5 = getDec().decode(buf.subarray(valStart, pos)).toLowerCase();
+    } else {
+      return null;
     }
+    if (f !== 1 && f !== 2 && f !== 3) kept.push(buf.subarray(rawStart, pos));
   }
-  if (!/^[a-f0-9]{32}$/.test(md5)) return null;
-  if (Object.values(CHRONOS_MAP).includes(md5)) return null;
+  if (!/^[a-f0-9]{32}$/.test(md5) || CHRONOS_TARGETS.has(md5)) return null;
 
   let next = CHRONOS_MAP[md5];
   if (!next) {
@@ -766,11 +1119,6 @@ function patchChronosField(chronosBytes) {
     else if (/\bbili-inter\b/.test(ua)) next = '8c3feda2e92bf60e8a7aeade1a231586';
     else next = '106d21a147f49e9d4ef86e2e8523474f';
   }
-
-  // Replace field 1 (md5) & field 2 (file), drop field 3 (sign), preserve unknown fields
-  const kept = inner
-    .filter((fld) => fld.f !== 1 && fld.f !== 2 && fld.f !== 3)
-    .map((fld) => chronosBytes.subarray(fld.start, fld.end));
   return cat([strField(1, next), strField(2, CHRONOS_BASE + next + '.zip'), ...kept]);
 }
 
@@ -794,7 +1142,7 @@ function buildVideoPoints(segs, duration) {
     lenField(
       1,
       cat([
-        varintField(1, 2), // type = 2 (chapter / segment)
+        varintField(1, 2),
         varintField(2, p.from),
         varintField(3, p.to),
         strField(4, p.content),
@@ -806,15 +1154,134 @@ function buildVideoPoints(segs, duration) {
 async function parseViewProgressReq(rawBody) {
   const reqG = await unpackGrpc(rawBody);
   if (!reqG) return null;
+  const buf = reqG.msg;
+  const end = buf.length;
+  let pos = 0;
   let aid = 0;
   let cid = 0;
-  try {
-    for (const fld of parse(reqG.msg)) {
-      if (fld.f === 1 && fld.wt === 0) aid = fld.num;
-      else if (fld.f === 2 && fld.wt === 0) cid = fld.num;
+  while (pos < end) {
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) break;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) break;
+    pos = _vp;
+    if (wt === 0) {
+      const num = readVarint(buf, pos, end);
+      if (num < 0) break;
+      pos = _vp;
+      if (f === 1) aid = num;
+      else if (f === 2) cid = num;
+    } else if (wt === 1) {
+      pos += 8;
+    } else if (wt === 5) {
+      pos += 4;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) break;
+      pos = _vp + n;
+    } else {
+      break;
     }
-  } catch (e) {}
+  }
   return aid ? { aid, cid } : null;
+}
+
+const PERM_FIELD = new Uint8Array([0x18, 0x01]); // varintField(3, 1)
+
+function patchGuideField(buf, start, end, segs, duration) {
+  let pos = start;
+  const gParts = [];
+  let hasVP = false;
+
+  while (pos < end) {
+    const rawStart = pos;
+    const key = readVarint(buf, pos, end);
+    if (key <= 0) return null;
+    const f = Math.floor(key / 8);
+    const wt = key & 7;
+    if (f === 0) return null;
+    pos = _vp;
+    let valStart = pos;
+    if (wt === 0) {
+      pos = skipVarint(buf, pos, end);
+      if (pos < 0) return null;
+    } else if (wt === 1) {
+      pos += 8;
+      if (pos > end) return null;
+    } else if (wt === 5) {
+      pos += 4;
+      if (pos > end) return null;
+    } else if (wt === 2) {
+      const n = readVarint(buf, pos, end);
+      if (n < 0 || n > end - _vp) return null;
+      valStart = _vp;
+      pos = valStart + n;
+    } else {
+      return null;
+    }
+
+    if (f === 2 && wt === 2) {
+      hasVP = true;
+      let p2 = valStart;
+      const vpParts = [];
+      let hasPerm = false;
+      while (p2 < pos) {
+        const rs2 = p2;
+        const k2 = readVarint(buf, p2, pos);
+        if (k2 <= 0) return null;
+        const f2 = Math.floor(k2 / 8);
+        const wt2 = k2 & 7;
+        p2 = _vp;
+        if (wt2 === 0) {
+          p2 = skipVarint(buf, p2, pos);
+          if (p2 < 0) return null;
+        } else if (wt2 === 1) {
+          p2 += 8;
+          if (p2 > pos) return null;
+        } else if (wt2 === 5) {
+          p2 += 4;
+          if (p2 > pos) return null;
+        } else if (wt2 === 2) {
+          const n2 = readVarint(buf, p2, pos);
+          if (n2 < 0 || n2 > pos - _vp) return null;
+          p2 = _vp + n2;
+        } else {
+          return null;
+        }
+        if (f2 === 3 && wt2 === 0) {
+          hasPerm = true;
+          vpParts.push(PERM_FIELD);
+        } else {
+          vpParts.push(buf.subarray(rs2, p2));
+        }
+      }
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
+        vpParts.push(
+          lenField(
+            1,
+            cat([
+              varintField(1, 2),
+              varintField(2, Math.floor(seg.start)),
+              varintField(3, Math.ceil(seg.end)),
+              strField(4, '⏩ ' + seg.label),
+            ])
+          )
+        );
+      }
+      if (!hasPerm) vpParts.push(PERM_FIELD);
+      gParts.push(lenField(2, cat(vpParts)));
+    } else {
+      gParts.push(buf.subarray(rawStart, pos));
+    }
+  }
+
+  if (!hasVP) {
+    const pts = buildVideoPoints(segs, duration);
+    gParts.push(lenField(2, cat([...pts, PERM_FIELD])));
+  }
+  return cat(gParts);
 }
 
 async function handleViewProgress(raw) {
@@ -835,78 +1302,78 @@ async function handleViewProgress(raw) {
 
   const { segs, duration } = await lookupSponsorSegments(aid, cid, 0);
   try {
-    const pointEntries = segs.length > 0 ? buildVideoPoints(segs, duration) : [];
-    const fields = parse(g.msg);
-    const parts = [];
-    let changed = false;
+    const buf = g.msg;
+    const end = buf.length;
+    let pos = 0;
+    let parts = null;
+    let lastCopied = 0;
     let hasGuide = false;
 
-    for (const fld of fields) {
-      if (fld.f === 2 && fld.wt === 2) {
-        // Field 2 = Chronos: swap to airborne-enabled Chronos zip (enables auto-seek)
-        const nc = patchChronosField(fld.val);
+    while (pos < end) {
+      const rawStart = pos;
+      const key = readVarint(buf, pos, end);
+      if (key <= 0) return null;
+      const f = Math.floor(key / 8);
+      const wt = key & 7;
+      if (f === 0) return null;
+      pos = _vp;
+      let valStart = pos;
+      if (wt === 0) {
+        pos = skipVarint(buf, pos, end);
+        if (pos < 0) return null;
+      } else if (wt === 1) {
+        pos += 8;
+        if (pos > end) return null;
+      } else if (wt === 5) {
+        pos += 4;
+        if (pos > end) return null;
+      } else if (wt === 2) {
+        const n = readVarint(buf, pos, end);
+        if (n < 0 || n > end - _vp) return null;
+        valStart = _vp;
+        pos = valStart + n;
+      } else {
+        return null;
+      }
+
+      if (f === 2 && wt === 2) {
+        let nc = null;
+        try {
+          nc = patchChronosField(buf, valStart, pos);
+        } catch (e) {}
         if (nc) {
+          if (!parts) parts = [];
+          if (rawStart > lastCopied) parts.push(buf.subarray(lastCopied, rawStart));
           parts.push(lenField(2, nc));
-          changed = true;
+          lastCopied = pos;
           log('ViewProgress: patched Chronos bundle');
-          continue;
         }
-      }
-      if (fld.f === 1 && fld.wt === 2 && pointEntries.length > 0) {
+      } else if (f === 1 && wt === 2 && segs.length > 0) {
         hasGuide = true;
-        const gFields = parse(fld.val);
-        const gParts = [];
-        let hasVP = false;
-        for (const gf of gFields) {
-          if (gf.f === 2 && gf.wt === 2) {
-            hasVP = true;
-            const vpFields = parse(gf.val);
-            const vpParts = [];
-            let hasPerm = false;
-            for (const vf of vpFields) {
-              if (vf.f === 3 && vf.wt === 0) {
-                hasPerm = true;
-                vpParts.push(varintField(3, 1));
-              } else {
-                vpParts.push(gf.val.subarray(vf.start, vf.end));
-              }
-            }
-            const adOnly = segs.map((seg) =>
-              lenField(
-                1,
-                cat([
-                  varintField(1, 2),
-                  varintField(2, Math.floor(seg.start)),
-                  varintField(3, Math.ceil(seg.end)),
-                  strField(4, '⏩ ' + seg.label),
-                ])
-              )
-            );
-            vpParts.push(...adOnly);
-            if (!hasPerm) vpParts.push(varintField(3, 1));
-            gParts.push(lenField(2, cat(vpParts)));
-          } else {
-            gParts.push(fld.val.subarray(gf.start, gf.end));
-          }
+        const ng = patchGuideField(buf, valStart, pos, segs, duration);
+        if (ng) {
+          if (!parts) parts = [];
+          if (rawStart > lastCopied) parts.push(buf.subarray(lastCopied, rawStart));
+          parts.push(lenField(1, ng));
+          lastCopied = pos;
         }
-        if (!hasVP) {
-          gParts.push(lenField(2, cat([...pointEntries, varintField(3, 1)])));
-        }
-        parts.push(lenField(1, cat(gParts)));
-        changed = true;
-        continue;
       }
-      parts.push(g.msg.subarray(fld.start, fld.end));
     }
 
-    if (!hasGuide && pointEntries.length > 0) {
-      const vp = cat([...pointEntries, varintField(3, 1)]);
-      parts.push(lenField(1, lenField(2, vp)));
-      changed = true;
+    if (!hasGuide && segs.length > 0) {
+      const pts = buildVideoPoints(segs, duration);
+      if (!parts) parts = [];
+      if (end > lastCopied) {
+        parts.push(buf.subarray(lastCopied, end));
+        lastCopied = end;
+      }
+      parts.push(lenField(1, lenField(2, cat([...pts, PERM_FIELD]))));
     }
 
-    if (pointEntries.length > 0) log(`ViewProgress: injected ${segs.length} sponsor chapter(s)`);
-    return changed ? await packGrpc(g.flag, cat(parts)) : null;
+    if (!parts) return null;
+    if (segs.length > 0) log(`ViewProgress: injected ${segs.length} sponsor chapter(s)`);
+    if (end > lastCopied) parts.push(buf.subarray(lastCopied, end));
+    return await packGrpc(g.flag, cat(parts), g.tail);
   } catch (e) {
     log('ViewProgress inject err: ' + e.message);
     return null;
@@ -919,11 +1386,15 @@ async function handleViewProgress(raw) {
   try {
     // Request stage: capture gRPC request metadata (aid/cid) for Egern http_response
     if (typeof $response === 'undefined' || !$response) {
-      if (CFG.sponsorBlock && $request && $request.body) {
-        if (/\/bilibili\.app\.(view|viewunite)\.v1\.View\/ViewProgress$/.test(URL_PATH)) {
-          const meta = await parseViewProgressReq($request.body);
-          if (meta) saveReqMeta('ViewProgress', meta);
-        }
+      if (
+        CFG.sponsorBlock &&
+        $request &&
+        $request.body &&
+        (URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/ViewProgress') ||
+          URL_PATH.endsWith('/bilibili.app.view.v1.View/ViewProgress'))
+      ) {
+        const meta = await parseViewProgressReq($request.body);
+        if (meta) saveReqMeta('ViewProgress', meta);
       }
       return $done({});
     }
@@ -931,33 +1402,42 @@ async function handleViewProgress(raw) {
     const body = $response.body;
     if (!body) return $done({});
 
-    // JSON endpoints live under /x/; binary-mode hands them over as decoded bytes.
-    if (typeof body === 'string' || /^https:\/\/app\.bilibili\.com\/x\//.test(URL_PATH)) {
-      const text = typeof body === 'string' ? body : dec.decode(body);
+    // JSON endpoints live under /x/; check route + feature flag BEFORE decoding/parsing
+    if (typeof body === 'string' || URL_PATH.startsWith('https://app.bilibili.com/x/')) {
+      const route = getJsonRoute(URL_PATH);
+      if (!route) return $done({});
+      const text = typeof body === 'string' ? body : getDec().decode(body);
       const obj = JSON.parse(text);
-      if (!handleJson(obj)) return $done({});
+      if (!handleJson(route, obj)) return $done({});
       const out = JSON.stringify(obj);
-      return $done({ body: typeof body === 'string' ? out : enc.encode(out) });
+      return $done({ body: typeof body === 'string' ? out : getEnc().encode(out) });
     }
 
     // Pause-screen & end-of-video ads: return empty uncompressed gRPC frame
-    if (CFG.view && /\/bilibili\.app\.viewunite\.v1\.View\/(PlayPause|ViewEndPage)$/.test(URL_PATH)) {
-      const headers = Object.assign({}, $response.headers, {
+    if (
+      CFG.view &&
+      (URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/PlayPause') ||
+        URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/ViewEndPage'))
+    ) {
+      const headers = cleanResponseHeaders({
         'grpc-status': '0',
         'grpc-message': '',
         'bili-status-code': '0',
         'grpc-encoding': 'identity',
       });
-      log(`${URL_PATH.split('/').pop()}: cleared`);
+      if (CFG.debug) log(`${URL_PATH.split('/').pop()}: cleared`);
       return $done({ headers, body: new Uint8Array(5) });
     }
 
     // SponsorBlock gRPC endpoints
     if (CFG.sponsorBlock) {
-      if (/\/bilibili\.app\.playerunite\.v1\.Player\/PlayViewUnite$/.test(URL_PATH)) {
+      if (URL_PATH.endsWith('/bilibili.app.playerunite.v1.Player/PlayViewUnite')) {
         return finishGrpc(await handlePlayViewUnite(body));
       }
-      if (/\/bilibili\.app\.(view|viewunite)\.v1\.View\/ViewProgress$/.test(URL_PATH)) {
+      if (
+        URL_PATH.endsWith('/bilibili.app.viewunite.v1.View/ViewProgress') ||
+        URL_PATH.endsWith('/bilibili.app.view.v1.View/ViewProgress')
+      ) {
         return finishGrpc(await handleViewProgress(body));
       }
     }
