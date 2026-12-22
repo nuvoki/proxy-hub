@@ -83,7 +83,7 @@ scriptings:
 - http_response:
     name: youtube-adblock
     match: ^https://youtubei\.googleapis\.com/youtubei/v1/(browse|next|player(\?|$)|search|get_watch|guide|reel/reel_item_watch|reel/reel_watch_sequence)
-    script_url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/egern/scripts/youtube-adblock.js
+    script_url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/egern/scripts/youtube-adblock.js
     body_required: true
     binary_body: true
     max_size: 5242880

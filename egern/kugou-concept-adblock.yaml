@@ -170,7 +170,7 @@ scriptings:
 - http_response:
     name: kugou-concept-adblock
     match: ^https?://(gateway\.kugou\.com/(ads\.(service|gateway)/v2/lite_v_(splash|popup|youth_home_banner|youth_my_page_popup|youth_player_popup|vip_center|search_no_focus)|youth/v1/(yueku/tab|account/get_vip_tips))|adservice\.kugou\.com/v2/lite_v_(youth_player_widget|youth_task_center))(\?|$)
-    script_url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/egern/scripts/kugou-concept-adblock.js
+    script_url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/egern/scripts/kugou-concept-adblock.js
     body_required: true
     max_size: 5242880
     timeout: 10

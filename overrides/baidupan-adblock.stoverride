@@ -81,5 +81,5 @@ http:
 
 script-providers:
   baidupan-adblock:
-    url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/scripts/baidupan-adblock.js
+    url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/scripts/baidupan-adblock.js
     interval: 86400

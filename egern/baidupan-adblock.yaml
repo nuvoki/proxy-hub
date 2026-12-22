@@ -154,7 +154,7 @@ scriptings:
 - http_response:
     name: baidupan-adblock
     match: ^https?://pan\.baidu\.com/(act/api/activityentry|rest/2\.0/pcs/adv|api/getconfig|api/getsyscfg|api/notice/list|api/taskscore/tasklist|buy/ad/(conf|get)|coins/center/notice|feed/kingkongdistrict|act/v2/(gamecenter/(recommend|gametaskinfo|historyplay)|lifeguide/home|ipcultivate/noticelist)|recommend/(searchbox/bottom|shortseries/list|yunyiduo/personal)|aisearch/kukuai/inspirationcards|rest/2\.0/xpan/smartprogram|rest/2\.0/membership/(product\?.*method=abconfig|user\?.*method=guide))(\?|$|&)
-    script_url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/egern/scripts/baidupan-adblock.js
+    script_url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/egern/scripts/baidupan-adblock.js
     body_required: true
     max_size: 5242880
     timeout: 10

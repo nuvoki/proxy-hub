@@ -65,5 +65,5 @@ http:
 
 script-providers:
   bilibili-adblock:
-    url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/scripts/bilibili-adblock.js
+    url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/scripts/bilibili-adblock.js
     interval: 86400

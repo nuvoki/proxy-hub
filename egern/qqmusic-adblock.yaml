@@ -127,7 +127,7 @@ scriptings:
 - http_response:
     name: qqmusic-adblock
     match: ^https?://((music|tmead)\.y\.qq\.com/maproxy/(getInfo|getPbCompressAd)|c6?\.y\.qq\.com/(tips/fcgi-bin/fcg_get_advert\.fcg|musichall/fcgi-bin/3g_get_mymusic_topbanner\.fcg))(\?|$)
-    script_url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/egern/scripts/qqmusic-adblock.js
+    script_url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/egern/scripts/qqmusic-adblock.js
     body_required: true
     binary_body: true
     max_size: 5242880

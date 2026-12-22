@@ -93,5 +93,5 @@ http:
 
 script-providers:
   kugou-concept-adblock:
-    url: https://raw.githubusercontent.com/xyz2332/proxy-hub/main/scripts/kugou-concept-adblock.js
+    url: https://raw.githubusercontent.com/nuvoki/proxy-hub/main/scripts/kugou-concept-adblock.js
     interval: 86400
